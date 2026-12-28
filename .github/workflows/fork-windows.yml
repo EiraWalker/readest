@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: private-s3-${{ github.ref }}
+  group: private-s3-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
@@ -99,19 +99,22 @@ jobs:
       - name: configure Android signing
         if: matrix.config.release == 'android'
         env:
-          PUBLISH: ${{ github.event_name == 'release' }}
-          KEY_ALIAS: ${{ github.event_name == 'release' && secrets.PRIVATE_S3_ANDROID_KEY_ALIAS || '' }}
-          KEY_PASSWORD: ${{ github.event_name == 'release' && secrets.PRIVATE_S3_ANDROID_KEY_PASSWORD || '' }}
-          KEY_BASE64: ${{ github.event_name == 'release' && secrets.PRIVATE_S3_ANDROID_KEY_BASE64 || '' }}
+          REQUIRE_RELEASE_KEY: ${{ github.event_name == 'release' }}
+          KEY_ALIAS: ${{ (github.event_name == 'release' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.PRIVATE_S3_ANDROID_KEY_ALIAS || '' }}
+          KEY_PASSWORD: ${{ (github.event_name == 'release' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.PRIVATE_S3_ANDROID_KEY_PASSWORD || '' }}
+          KEY_BASE64: ${{ (github.event_name == 'release' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.PRIVATE_S3_ANDROID_KEY_BASE64 || '' }}
         run: |
           set -euo pipefail
           key_file="$RUNNER_TEMP/private-s3-android.jks"
-          if [ "$PUBLISH" = true ]; then
-            : "${KEY_ALIAS:?Missing fork Android release key alias}"
-            : "${KEY_PASSWORD:?Missing fork Android release key password}"
-            : "${KEY_BASE64:?Missing fork Android release keystore}"
+          if [[ -n "$KEY_ALIAS" && -n "$KEY_PASSWORD" && -n "$KEY_BASE64" ]]; then
             printf '%s' "$KEY_BASE64" | base64 -d > "$key_file"
+            echo 'ANDROID_APK_SUFFIX=' >> "$GITHUB_ENV"
           else
+            if [ "$REQUIRE_RELEASE_KEY" = true ]; then
+              echo '::error::The fork Android release signing secrets are required.'
+              exit 1
+            fi
+            echo 'ANDROID_APK_SUFFIX=-test' >> "$GITHUB_ENV"
             KEY_ALIAS=readest-ci
             KEY_PASSWORD=$(openssl rand -hex 24)
             keytool -genkeypair -keystore "$key_file" -storepass "$KEY_PASSWORD" -keypass "$KEY_PASSWORD" \
@@ -137,7 +140,7 @@ jobs:
           unzip -Z1 "$apk" | awk -F/ '$1 == "lib" && NF > 2 { abi[$2] = 1 } END { exit !(abi["arm64-v8a"] && length(abi) == 1) }'
           mkdir -p ../../dist-private
           version=$(node -p 'require("./package.json").version')
-          cp "$apk" "../../dist-private/Readest_Private_${version}_arm64.apk"
+          cp "$apk" "../../dist-private/Readest_Private_${version}_arm64${ANDROID_APK_SUFFIX}.apk"
 
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         if: matrix.config.release == 'windows'
@@ -178,9 +181,10 @@ jobs:
   publish:
     needs: build-tauri
     if: >-
-      github.repository == 'EiraWalker/readest' && github.event_name == 'release' &&
-      startsWith(github.event.release.tag_name, 'v') &&
-      contains(github.event.release.tag_name, '-private-s3.')
+      github.repository == 'EiraWalker/readest' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') &&
+        contains(github.event.release.tag_name, '-private-s3.')))
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -191,8 +195,58 @@ jobs:
           pattern: readest-private-*
           merge-multiple: true
           path: dist-private
-      - name: upload to the fork's GitHub Release
+      - name: upload to the existing fork GitHub Release
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: .github/scripts/retry.sh gh release upload --repo "$GITHUB_REPOSITORY" "$RELEASE_TAG" dist-private/* --clobber
+
+      - name: publish the main build to the fork's GitHub Releases
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          version=$(jq -er .version apps/readest-app/package.json)
+          tag="v${version}-private-s3.main.${GITHUB_RUN_ID}"
+          refs=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+          if [[ -n "$refs" && $(tail -n 1 <<< "$refs" | cut -f 1) != "$GITHUB_SHA" ]]; then
+            echo '::error::The existing tag points to a different commit.'
+            exit 1
+          fi
+
+          windows=(dist-private/*_x64-setup.exe dist-private/*_x64-portable.zip)
+          android=(dist-private/*_arm64.apk)
+          if [[ ${#windows[@]} -ne 2 || ${#android[@]} -gt 1 || ! -f "${windows[0]}" || ! -f "${windows[1]}" ]]; then
+            echo '::error::Unexpected release assets.'
+            exit 1
+          fi
+
+          if release=$(gh release view "$tag" --json isDraft,targetCommitish); then
+            if [[ $(jq -r .targetCommitish <<< "$release") != "$GITHUB_SHA" ]]; then
+              echo '::error::The existing release targets a different commit.'
+              exit 1
+            fi
+            if [[ $(jq -r .isDraft <<< "$release") == false ]]; then
+              echo "Release $tag is already published."
+              exit 0
+            fi
+          else
+            notes="Private S3 build from \`$GITHUB_SHA\`."
+            if [[ ${#android[@]} -eq 0 ]]; then
+              notes+=$'\n\nAndroid release signing secrets are unavailable. The test-signed APK is available in the Actions run.'
+            fi
+            notes+=$'\n\n'"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            gh release create "$tag" --draft --target "$GITHUB_SHA" \
+              --title "Readest Private $version (main build $GITHUB_RUN_NUMBER)" --notes "$notes"
+          fi
+
+          .github/scripts/retry.sh gh release upload "$tag" "${windows[@]}" "${android[@]}" --clobber
+          latest=false
+          if [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) == "$GITHUB_SHA" ]]; then
+            latest=true
+          fi
+          gh release edit "$tag" --draft=false --latest="$latest"
