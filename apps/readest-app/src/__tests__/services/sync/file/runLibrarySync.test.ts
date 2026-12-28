@@ -270,15 +270,19 @@ describe('runFileBookUpload', () => {
   });
 
   test('pushes the book to every enabled backend', async () => {
-    expect(await runFileBookUpload(envConfig, makeBook('h1'))).toBe(true);
+    const book = makeBook('h1');
+    const onProgress = vi.fn();
+    expect(await runFileBookUpload(envConfig, book, onProgress)).toBe('uploaded');
     expect(pushBookFile).toHaveBeenCalledTimes(2);
+    expect(pushBookFile).toHaveBeenNthCalledWith(1, book, { verifyContent: true, onProgress });
+    expect(pushBookFile).toHaveBeenNthCalledWith(2, book, { verifyContent: true, onProgress });
   });
 
   test('succeeds when at least one backend takes the book', async () => {
     pushBookFile
       .mockRejectedValueOnce(new Error('drive is down'))
       .mockResolvedValueOnce({ uploaded: true });
-    expect(await runFileBookUpload(envConfig, makeBook('h1'))).toBe(true);
+    expect(await runFileBookUpload(envConfig, makeBook('h1'))).toBe('uploaded');
   });
 
   test('fails when no backend takes the book', async () => {
@@ -290,7 +294,7 @@ describe('runFileBookUpload', () => {
     pushBookFile
       .mockResolvedValueOnce({ uploaded: false, reason: 'remote-matches' })
       .mockResolvedValueOnce({ uploaded: false, reason: 'no-source' });
-    expect(await runFileBookUpload(envConfig, makeBook('h1'))).toBe(true);
+    expect(await runFileBookUpload(envConfig, makeBook('h1'))).toBe('remote-matches');
   });
 });
 

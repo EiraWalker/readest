@@ -2992,5 +2992,21 @@
   "Show a QR code for the selected text": "显示所选文本的二维码",
   "Select a shorter passage to share as a QR code.": "请选择较短的段落以二维码分享。",
   "QR code for the selected text": "所选文本的二维码",
-  "Navigation History": "导航历史"
+  "Navigation History": "导航历史",
+  "Unable to back up account credentials": "无法备份账户凭据",
+  "Unable to restore settings and S3 credentials": "无法恢复设置和 S3 凭据",
+  "Copy Explanation Prompt": "复制解释提示词",
+  "Copy a Chinese explanation prompt with the selected text and its source": "复制包含所选文字及其出处的中文解释提示词",
+  "Explanation prompt copied": "已复制解释提示词",
+  "Could not copy explanation prompt. Please try again.": "无法复制解释提示词，请重试。",
+  "Explanation Prompt": "解释提示词",
+  "One prompt template for all books on this device.": "此设备上的所有书籍共用一份提示词模板。",
+  "Prompt Template": "提示词模板",
+  "Include {{placeholder}} in the template.": "请在模板中加入 {{placeholder}}。",
+  "Could not save the prompt template. Please try again.": "无法保存提示词模板，请重试。",
+  "The complete selected text.": "完整的所选文字。",
+  "Available title, author, chapter, location and link.": "可用的书名、作者、章节、位置和链接。",
+  "Only these two placeholders are replaced. No extra instructions are added.": "仅替换这两个标识符，不会额外添加指令。",
+  "Already synced: {{title}}": "已同步：{{title}}",
+  "Transferring {{title}}": "正在传输 {{title}}"
 }

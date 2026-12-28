@@ -1,5 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import { formatSyncFailure } from './syncResult';
+import { isPrivateS3Mode } from '../privateS3';
 
 import type { Book } from '@/types/book';
 import { recordFlow } from '@/services/sync/dataFlow/log';
@@ -233,22 +234,30 @@ export const runFileLibrarySyncPass = async (
 /**
  * Explicit per-book Upload, mirrored to EVERY enabled backend — the Book Details
  * / bookshelf cloud buttons call this alongside (or instead of) the Readest
- * Cloud transfer queue. Pushes the binary (HEAD short-circuited; an
- * already-mirrored file counts as success) plus the cover, best-effort per
- * backend. Succeeds when at least one backend took the book. Toasts are the
- * caller's job.
+ * Cloud transfer queue. Verifies content before skipping the binary and
+ * pushes the cover best-effort. Preserves uploaded vs already-matching
+ * outcomes; succeeds when at least one backend took the book. Toasts are
+ * the caller's job.
  */
-export const runFileBookUpload = async (envConfig: EnvConfigType, book: Book): Promise<boolean> => {
+export const runFileBookUpload = async (
+  envConfig: EnvConfigType,
+  book: Book,
+  onProgress?: ProgressHandler,
+): Promise<'uploaded' | 'remote-matches' | false> => {
   const backends = getActiveFileSyncBackends(useSettingsStore.getState().settings);
-  let anyUploaded = false;
+  let outcome: 'uploaded' | 'remote-matches' | false = false;
   for (const kind of backends) {
     try {
       const engine = await buildEngine(envConfig, kind);
       if (!engine) continue;
-      const result = await engine.pushBookFile(book);
+      const result = await engine.pushBookFile(book, {
+        verifyContent: isPrivateS3Mode(),
+        onProgress,
+      });
       if (result.uploaded) recordFlow({ ...bookFile(kind, 'push'), bookTitle: book.title });
       if (!result.uploaded && result.reason !== 'remote-matches') continue;
-      anyUploaded = true;
+      if (result.uploaded) outcome = 'uploaded';
+      else if (!outcome) outcome = 'remote-matches';
       try {
         await engine.pushBookCover(book);
       } catch (e) {
@@ -263,7 +272,7 @@ export const runFileBookUpload = async (envConfig: EnvConfigType, book: Book): P
       });
     }
   }
-  return anyUploaded;
+  return outcome;
 };
 
 /**

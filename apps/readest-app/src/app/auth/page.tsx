@@ -32,6 +32,8 @@ import WindowButtons from '@/components/WindowButtons';
 import type { OAuthProvider } from './components/ProviderLogin';
 import AuthPanel from './components/AuthPanel';
 import DeviceLimitPanel from './components/DeviceLimitPanel';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
+import { PrivateSyncPage } from '../user/components/PrivateSyncPage';
 
 interface SingleInstancePayload {
   args: string[];
@@ -47,6 +49,10 @@ const USE_APPLE_SIGN_IN = process.env['NEXT_PUBLIC_USE_APPLE_SIGN_IN'] === 'true
 const isReaderBeneath = () => Object.keys(useReaderStore.getState().viewStates).length > 0;
 
 export default function AuthPage() {
+  return isPrivateS3Mode() ? <PrivateSyncPage /> : <OfficialAuthPage />;
+}
+
+function OfficialAuthPage() {
   const _ = useTranslation();
   const router = useRouter();
   const { login } = useAuth();

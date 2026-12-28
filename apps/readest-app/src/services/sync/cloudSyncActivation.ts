@@ -4,6 +4,7 @@ import type {
   CloudSyncProviderKind,
   ForgettableConnection,
 } from '@/services/sync/cloudSyncProvider';
+import { isPrivateS3Mode } from './privateS3';
 import { settingsKeyForBackend, withConnectionForgotten } from '@/services/sync/cloudSyncProvider';
 import { publishConnectionForget } from '@/services/sync/replicaSettingsSync';
 import { useSettingsStore } from '@/store/settingsStore';
@@ -149,6 +150,6 @@ export const forgetCloudProviderConnection = async (
     kind,
   );
   // Only after the save succeeded, so a failed save leaves the cloud as is.
-  await publishConnectionForget(kind);
+  if (!isPrivateS3Mode()) await publishConnectionForget(kind);
   return next;
 };

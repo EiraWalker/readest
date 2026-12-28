@@ -34,7 +34,7 @@ export interface RemoteFontIndex {
 const isPlainName = (name: unknown) =>
   typeof name === 'string' && name !== '' && name !== '.' && name !== '..' && !/[\\/]/.test(name);
 
-const parseFontIndex = (raw: string | null): RemoteFont[] => {
+export const parseFontIndex = (raw: string | null): RemoteFont[] => {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw) as RemoteFontIndex;

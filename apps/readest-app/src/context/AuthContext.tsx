@@ -15,6 +15,7 @@ import { supabase } from '@/utils/supabase';
 import { claimGiftCards } from '@/libs/payment/gift/client';
 import { fetchSyncDevices, hasDeviceLimit } from '@/libs/syncDevices';
 import posthog from 'posthog-js';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 
 interface AuthContextType {
   token: string | null;
@@ -28,13 +29,13 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [token, setToken] = useState<string | null>(() => {
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && !isPrivateS3Mode()) {
       return localStorage.getItem('token');
     }
     return null;
   });
   const [user, setUser] = useState<User | null>(() => {
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && !isPrivateS3Mode()) {
       const userJson = localStorage.getItem('user');
       return userJson ? JSON.parse(userJson) : null;
     }
@@ -44,6 +45,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const signingOut = useRef(false);
 
   useEffect(() => {
+    if (isPrivateS3Mode()) return;
     type Session = { access_token: string; refresh_token: string; user: User };
     // The SDK's latest report, so a device check that answers late can't
     // publish a session that has changed or ended since.

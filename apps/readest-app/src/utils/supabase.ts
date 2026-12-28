@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { getRuntimeConfig } from '@/services/runtimeConfig';
 import { withAuthRequestTimeout } from './authRequestTimeout';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 
 const supabaseUrl =
   getRuntimeConfig()?.supabaseUrl ||
@@ -55,9 +56,11 @@ const proxyAuthFetch: typeof fetch = async (input, init) => {
 export const supabase = createClient(
   supabaseUrl,
   supabaseAnonKey,
-  READEST_CLOUD_HOSTS.includes(new URL(supabaseUrl).hostname)
-    ? { auth: { storageKey: 'sb-readest-auth-token' }, global: { fetch: proxyAuthFetch } }
-    : { global: { fetch: authFetch } },
+  isPrivateS3Mode()
+    ? { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } }
+    : READEST_CLOUD_HOSTS.includes(new URL(supabaseUrl).hostname)
+      ? { auth: { storageKey: 'sb-readest-auth-token' }, global: { fetch: proxyAuthFetch } }
+      : { global: { fetch: authFetch } },
 );
 
 export const createSupabaseClient = (accessToken?: string) => {

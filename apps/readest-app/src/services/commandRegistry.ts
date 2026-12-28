@@ -558,6 +558,12 @@ const controlPanelItems = [
     section: 'Annotation Tools',
   },
   {
+    id: 'settings.control.explanationPrompt',
+    labelKey: _('Explanation Prompt'),
+    keywords: ['explanation', 'prompt', 'template', 'selection', 'source', 'copy'],
+    section: 'Annotation Tools',
+  },
+  {
     id: 'settings.control.copyWithCitation',
     labelKey: _('Copy with Citation'),
     keywords: ['copy', 'citation', 'cite', 'reference', 'source', 'quote'],

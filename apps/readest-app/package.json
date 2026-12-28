@@ -13,6 +13,8 @@
     "dev-web:vinext": "dotenv -e .env.web -- vinext dev",
     "build-web:vinext": "dotenv -e .env.web -- vinext build",
     "start-web:vinext": "dotenv -e .env.web -- vinext start",
+    "build:private-s3": "dotenv -v NEXT_PUBLIC_PRIVATE_S3=true -v NEXT_PUBLIC_APP_PLATFORM=tauri -e .env.tauri -- next build",
+    "dev:private-s3": "dotenv -v NEXT_PUBLIC_PRIVATE_S3=true -v NEXT_PUBLIC_APP_PLATFORM=tauri -e .env.tauri -- next dev",
     "build-tauri": "dotenv -e .env.tauri -- next build",
     "build-browser-ext": "pnpm --filter @readest/send-to-readest-extension build",
     "upload-sourcemaps": "node scripts/upload-sourcemaps.mjs",

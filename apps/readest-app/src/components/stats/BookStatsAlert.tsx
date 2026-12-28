@@ -1,7 +1,7 @@
 import React from 'react';
 import Alert from '@/components/Alert';
 import ModalPortal from '@/components/ModalPortal';
-import { useAuth } from '@/context/AuthContext';
+import { useSyncIdentity } from '@/hooks/useSyncIdentity';
 import { useTranslation } from '@/hooks/useTranslation';
 import { isSyncCategoryEnabled } from '@/services/sync/syncCategories';
 import type { StatisticsDb } from '@/services/statistics/statisticsDb';
@@ -26,19 +26,20 @@ interface BookStatsAlertProps {
  */
 const BookStatsAlert: React.FC<BookStatsAlertProps> = ({ db, action, onClose, onDone }) => {
   const _ = useTranslation();
-  const { user } = useAuth();
-  const synced = !!user && isSyncCategoryEnabled('stats');
+  const syncIdentity = useSyncIdentity();
+  const synced = !!syncIdentity && isSyncCategoryEnabled('stats');
   const merge = action.type === 'merge';
 
   const handleConfirm = async () => {
     try {
       // Loaded here so the menus that import the stats dialog don't pull the
       // sync client (and its API base URL) into their module graph.
-      const [{ SyncClient }, sync] = await Promise.all([
+      const [{ SyncClient }, sync, { getPrivateS3StatsClient }] = await Promise.all([
         import('@/libs/sync'),
         import('@/services/statistics/statsSync'),
+        import('@/services/sync/privateS3Runtime'),
       ]);
-      const client = synced ? new SyncClient() : null;
+      const client = synced ? ((await getPrivateS3StatsClient()) ?? new SyncClient()) : null;
       if (action.type === 'merge') {
         await sync.mergeBookStats(db, client, action.sources, action.target);
       } else {

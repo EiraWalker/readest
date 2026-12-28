@@ -38,6 +38,8 @@ import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { isTauriAppPlatform } from '@/services/environment';
 import { tauriDownload, tauriUpload } from '@/utils/transfer';
 import type { ProgressHandler } from '@/utils/transfer';
+import { resolveS3Credentials, type S3Credentials } from './credentials';
+import { md5 } from '@/utils/md5';
 import {
   FileEntry,
   FileHead,
@@ -53,8 +55,9 @@ export interface S3ProviderConfig {
   /** SigV4 region; 'auto' works for R2/MinIO, AWS wants the bucket region. */
   region?: string;
   bucket: string;
-  accessKeyId: string;
-  secretAccessKey: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  credentialRef?: string;
 }
 
 /** Injected `fetch`, typed to what the provider uses (string URL + init). */
@@ -92,6 +95,9 @@ const MS_PER_SEC = 1000;
 
 /** Lifetime of presigned streaming URLs (seconds) — generous for large books. */
 const PRESIGN_EXPIRES_SEC = 3600;
+// Share verified versions across short-lived engines without persisting content.
+const verifiedContentMD5 = new Map<string, string>();
+const MAX_VERIFIED_CONTENT_VERSIONS = 128;
 
 /** Request-name for error messages; names which operation/path failed. */
 type S3Operation = 'list' | 'download' | 'upload' | 'stat' | 'delete';
@@ -193,7 +199,7 @@ class S3ProviderImpl {
   private readonly baseUrl: string;
 
   constructor(
-    config: S3ProviderConfig,
+    config: S3ProviderConfig & S3Credentials,
     private readonly fetchFn: S3FetchFn,
     private readonly sleep: S3SleepFn = defaultSleep,
   ) {
@@ -218,6 +224,40 @@ class S3ProviderImpl {
   async readBinary(path: string): Promise<ArrayBuffer | null> {
     const res = await this.getObject(path);
     return res ? res.arrayBuffer() : null;
+  }
+
+  async readFileMD5(path: string, etag?: string): Promise<string | null> {
+    const url = this.urlFor(keyFor(path));
+    const cacheKey = etag && !etag.startsWith('W/') ? `${url}\0${etag}` : null;
+    if (cacheKey && verifiedContentMD5.has(cacheKey)) return verifiedContentMD5.get(cacheKey)!;
+    const res = await this.getObject(path);
+    if (!res) return null;
+    const hash = md5.create();
+    const reader = res.body?.getReader();
+    if (reader) {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          hash.update(value);
+        }
+      } catch (error) {
+        await reader.cancel().catch(() => {});
+        throw error;
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const digest = hash.hex();
+    // Associate only with the GET's version: HEAD and GET may race a writer.
+    const version = res.headers.get('etag')?.replace(/^"|"$/g, '');
+    if (version && !version.startsWith('W/')) {
+      verifiedContentMD5.set(`${url}\0${version}`, digest);
+      if (verifiedContentMD5.size > MAX_VERIFIED_CONTENT_VERSIONS) {
+        verifiedContentMD5.delete(verifiedContentMD5.keys().next().value!);
+      }
+    }
+    return digest;
   }
 
   private async getObject(path: string): Promise<Response | null> {
@@ -350,13 +390,18 @@ class S3ProviderImpl {
    * the JS heap. Returns `false` on a swallowed failure (provider contract:
    * the engine re-ensures dirs and retries once, then throws).
    */
-  async uploadStream(remotePath: string, localPath: string): Promise<boolean> {
+  async uploadStream(
+    remotePath: string,
+    localPath: string,
+    onProgress?: ProgressHandler,
+  ): Promise<boolean> {
     try {
       const url = await this.presign(HTTP_PUT, remotePath);
-      await tauriUpload(url, localPath, 'PUT');
+      await tauriUpload(url, localPath, 'PUT', onProgress);
       return true;
-    } catch (e) {
-      console.warn('S3Provider.uploadStream failed', remotePath, e);
+    } catch {
+      // Native network errors can include the presigned URL and signing key id.
+      console.warn('S3Provider.uploadStream failed', remotePath);
       return false;
     }
   }
@@ -371,8 +416,8 @@ class S3ProviderImpl {
       const url = await this.presign(HTTP_GET, remotePath);
       await tauriDownload(url, localPath, onProgress);
       return true;
-    } catch (e) {
-      console.warn('S3Provider.downloadStream failed', remotePath, e);
+    } catch {
+      console.warn('S3Provider.downloadStream failed', remotePath);
       return false;
     }
   }
@@ -448,23 +493,40 @@ export const createS3Provider = (
   fetchFn: S3FetchFn = resolveFetch(),
   options: S3ProviderOptions = {},
 ): FileSyncProvider => {
-  const impl = new S3ProviderImpl(config, fetchFn, options.sleep);
+  let pending: Promise<S3ProviderImpl> | undefined;
+  const implementation = (): Promise<S3ProviderImpl> => {
+    pending ??= resolveS3Credentials(config)
+      .then((resolved) => new S3ProviderImpl(resolved, fetchFn, options.sleep))
+      .catch((error: unknown) => {
+        pending = undefined;
+        throw error;
+      });
+    return pending;
+  };
   const provider: FileSyncProvider = {
-    rootPath: impl.rootPath,
-    readText: (path) => wrap(() => impl.readText(path)),
-    readBinary: (path) => wrap(() => impl.readBinary(path)),
-    head: (path) => wrap(() => impl.head(path)),
-    list: (path) => wrap(() => impl.list(path)),
-    writeText: (path, body, contentType) => wrap(() => impl.writeText(path, body, contentType)),
-    writeBinary: (path, body, contentType) => wrap(() => impl.writeBinary(path, body, contentType)),
-    ensureDir: (paths) => wrap(() => impl.ensureDir(paths)),
-    deleteDir: (path) => wrap(() => impl.deleteDir(path)),
+    rootPath: '/',
+    readText: (path) => wrap(async () => (await implementation()).readText(path)),
+    readBinary: (path) => wrap(async () => (await implementation()).readBinary(path)),
+    readFileMD5: (path, etag) => wrap(async () => (await implementation()).readFileMD5(path, etag)),
+    head: (path) => wrap(async () => (await implementation()).head(path)),
+    list: (path) => wrap(async () => (await implementation()).list(path)),
+    writeText: (path, body, contentType) =>
+      wrap(async () => (await implementation()).writeText(path, body, contentType)),
+    writeBinary: (path, body, contentType) =>
+      wrap(async () => (await implementation()).writeBinary(path, body, contentType)),
+    ensureDir: (paths) => wrap(async () => (await implementation()).ensureDir(paths)),
+    deleteDir: (path) => wrap(async () => (await implementation()).deleteDir(path)),
   };
 
   if (isTauriAppPlatform()) {
-    provider.uploadStream = (remotePath, localPath) => impl.uploadStream(remotePath, localPath);
-    provider.downloadStream = (remotePath, localPath, onProgress) =>
-      impl.downloadStream(remotePath, localPath, onProgress);
+    provider.uploadStream = async (remotePath, localPath, onProgress) =>
+      implementation()
+        .then((impl) => impl.uploadStream(remotePath, localPath, onProgress))
+        .catch(() => false);
+    provider.downloadStream = async (remotePath, localPath, onProgress) =>
+      implementation()
+        .then((impl) => impl.downloadStream(remotePath, localPath, onProgress))
+        .catch(() => false);
   }
 
   return provider;

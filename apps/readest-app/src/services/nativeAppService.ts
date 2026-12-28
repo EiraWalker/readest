@@ -54,6 +54,7 @@ import { detectViewTransitionGroup, detectViewTransitionsAPI } from '@/utils/vie
 import { useLibraryStore } from '@/store/libraryStore';
 
 import { BaseAppService } from './appService';
+import { isPrivateS3Mode } from './sync/privateS3';
 import {
   buildCoverThumbnailRequests,
   COVER_THUMBNAIL_READY_EVENT,
@@ -604,6 +605,7 @@ export class NativeAppService extends BaseAppService {
   override hasHaptics = OS_TYPE === 'ios' || OS_TYPE === 'android';
   override hasUpdater =
     OS_TYPE !== 'ios' &&
+    !isPrivateS3Mode() &&
     !process.env['NEXT_PUBLIC_DISABLE_UPDATER'] &&
     !window.__READEST_UPDATER_DISABLED;
   // orientation lock is not supported on iPad
@@ -667,9 +669,20 @@ export class NativeAppService extends BaseAppService {
         console.warn('[nativeAppService] is_updater_disabled failed:', err);
       }
     }
-    if (
-      process.env['NEXT_PUBLIC_PORTABLE_APP'] ||
-      (await this.fs.exists(`${execDir}/${SETTINGS_FILENAME}`, 'None'))
+    const privateRoot =
+      isPrivateS3Mode() && this.isDesktopApp ? await join(execDir, 'ReadestPrivate') : undefined;
+    if (privateRoot) {
+      await this.fs.createDir(privateRoot, 'None', true);
+      this.isPortableApp = true;
+      this.fs.resolvePath = getPathResolver({
+        customRootDir: privateRoot,
+        isPortable: true,
+        execDir: privateRoot,
+      });
+    } else if (
+      this.isDesktopApp &&
+      (process.env['NEXT_PUBLIC_PORTABLE_APP'] ||
+        (await this.fs.exists(`${execDir}/${SETTINGS_FILENAME}`, 'None')))
     ) {
       this.isPortableApp = true;
       this.fs.resolvePath = getPathResolver({
@@ -684,7 +697,7 @@ export class NativeAppService extends BaseAppService {
       this.fs.resolvePath = getPathResolver({
         customRootDir,
         isPortable: this.isPortableApp,
-        execDir,
+        execDir: privateRoot ?? execDir,
       });
       // Validate the root before anything depends on it. We deliberately keep
       // the custom resolver installed when it fails: silently falling back to
@@ -823,7 +836,10 @@ export class NativeAppService extends BaseAppService {
     this.fs.resolvePath = getPathResolver({
       customRootDir,
       isPortable: this.isPortableApp,
-      execDir: this.execDir,
+      execDir:
+        isPrivateS3Mode() && this.isDesktopApp && this.execDir
+          ? await join(this.execDir, 'ReadestPrivate')
+          : this.execDir,
     });
     await this.prepareBooksDir();
   }

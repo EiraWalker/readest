@@ -3,6 +3,8 @@ import type { Configuration, FileEntry, ZipWriter } from '@zip.js/zip.js';
 import { AppService, FileItem } from '@/types/system';
 import { EXTS } from '@/libs/document';
 import { isTauriAppPlatform } from '@/services/environment';
+import { getPrivateS3Identity, isPrivateS3Mode } from '@/services/sync/privateS3';
+import { clearS3Credentials, saveS3Credentials } from '@/services/sync/providers/s3/credentials';
 import { Book, BookConfig, BookNote } from '@/types/book';
 import { SystemSettings } from '@/types/settings';
 import type { PageStatEvent, StatBook } from '@/types/statistics';
@@ -20,6 +22,7 @@ import {
   writeVocabularyFile,
 } from '@/services/vocabulary/persistence';
 import { useVocabularyStore } from '@/store/vocabularyStore';
+import { stubTranslation as _ } from '@/utils/misc';
 
 /** Book file extensions for identifying book files in backup directories. */
 const BOOK_EXTS = new Set(Object.values(EXTS));
@@ -92,6 +95,8 @@ export const BACKUP_SETTINGS_BLACKLIST = [
   's3.deviceId',
   's3.lastSyncedAt',
   's3.providerSelectedAt',
+  // Native-store references are device-local, even when exporting the keys.
+  's3.credentialRef',
   'icloud.deviceId',
   'icloud.lastSyncedAt',
   'icloud.providerSelectedAt',
@@ -131,8 +136,6 @@ export const BACKUP_SETTINGS_CREDENTIAL_FIELDS = [
   'pagebound.refreshToken',
   'pagebound.apiToken',
   'notion.accessToken',
-  // S3 access keys are strong, long-lived cloud credentials — strip them from
-  // unencrypted backup zips unless the user opts into including credentials.
   's3.accessKeyId',
   's3.secretAccessKey',
   'aiSettings.aiGatewayApiKey',
@@ -171,6 +174,10 @@ export function sanitizeSettingsForBackup(
   }
   for (const path of BACKUP_SETTINGS_BLACKLIST) {
     deletePath(clone, path);
+  }
+  if (isPrivateS3Mode()) {
+    deletePath(clone, 's3.accessKeyId');
+    deletePath(clone, 's3.secretAccessKey');
   }
   if (!options.includeCredentials) {
     for (const path of BACKUP_SETTINGS_CREDENTIAL_FIELDS) {
@@ -241,9 +248,24 @@ export function mergeRestoredSettings(
   current: SystemSettings,
   backup: Partial<SystemSettings>,
 ): SystemSettings {
+  const portableBackup = { ...backup };
+  if (portableBackup.s3) {
+    portableBackup.s3 = { ...portableBackup.s3 };
+    if (isPrivateS3Mode()) {
+      delete portableBackup.s3.accessKeyId;
+      delete portableBackup.s3.secretAccessKey;
+    }
+    delete portableBackup.s3.credentialRef;
+    if (isPrivateS3Mode() && current.s3?.endpoint && current.s3.bucket) {
+      // An existing library keeps its space even when a backup came from a peer.
+      portableBackup.s3.endpoint = current.s3.endpoint;
+      portableBackup.s3.region = current.s3.region;
+      portableBackup.s3.bucket = current.s3.bucket;
+    }
+  }
   const merged = deepMerge(
     current as unknown as Record<string, unknown>,
-    backup as unknown as Record<string, unknown>,
+    portableBackup as unknown as Record<string, unknown>,
   ) as unknown as SystemSettings;
   if (current.bookshelves || backup.bookshelves)
     merged.bookshelves = mergeBookshelfStates(current.bookshelves, backup.bookshelves);
@@ -797,19 +819,62 @@ export async function restoreFromBackupZip(
   let settingsRestored = false;
   const settingsEntry = fileEntries.find((e) => e.filename === SETTINGS_BACKUP_FILENAME);
   if (settingsEntry) {
+    let restoredCredentialRef: string | undefined;
+    let restoresCredentials = false;
     try {
       const data = await settingsEntry.getData!(new Uint8ArrayWriter());
       const backupSettings: Partial<SystemSettings> = JSON.parse(new TextDecoder().decode(data));
       const currentSettings = await appService.loadSettings();
-      await appService.saveSettings(mergeRestoredSettings(currentSettings, backupSettings));
+      const merged = mergeRestoredSettings(currentSettings, backupSettings);
+      const s3 = backupSettings.s3;
+      restoresCredentials = !!(
+        isPrivateS3Mode() &&
+        s3 &&
+        ('accessKeyId' in s3 || 'secretAccessKey' in s3)
+      );
+      if (restoresCredentials && s3) {
+        const backupSpace = getPrivateS3Identity({ ...merged, s3: { ...s3, enabled: true } });
+        const currentSpace = getPrivateS3Identity({
+          ...currentSettings,
+          s3: { ...currentSettings.s3, enabled: true },
+        });
+        const bound = currentSettings.s3?.endpoint && currentSettings.s3.bucket;
+        // Keep a bound library's space and keys together; never apply another space's keys.
+        if (!bound || (backupSpace === currentSpace && s3.region === currentSettings.s3.region)) {
+          if (
+            !backupSpace ||
+            typeof s3.accessKeyId !== 'string' ||
+            !s3.accessKeyId.trim() ||
+            typeof s3.secretAccessKey !== 'string' ||
+            !s3.secretAccessKey.trim()
+          ) {
+            throw new Error('Invalid S3 credentials in backup');
+          }
+          restoredCredentialRef = await saveS3Credentials({
+            accessKeyId: s3.accessKeyId,
+            secretAccessKey: s3.secretAccessKey,
+          });
+          merged.s3.credentialRef = restoredCredentialRef;
+        }
+      }
+      await appService.saveSettings(merged);
       settingsRestored = true;
-    } catch (error) {
+      if (restoredCredentialRef && currentSettings.s3?.credentialRef) {
+        void clearS3Credentials(currentSettings.s3.credentialRef).catch(() => {});
+      }
+    } catch {
+      if (restoredCredentialRef) await clearS3Credentials(restoredCredentialRef).catch(() => {});
+      if (restoresCredentials) {
+        await reader.close();
+        throw new Error(_('Unable to restore settings and S3 credentials'));
+      }
+      // Invalid JSON may contain credentials in its parse error.
+      console.warn('Failed to restore settings from backup');
       // Settings are the whole restore without a library: report the failure.
       if (!libraryEntry) {
         await reader.close();
-        throw error;
+        throw new Error('Invalid settings backup');
       }
-      console.warn('Failed to restore settings from backup:', error);
     }
   }
 

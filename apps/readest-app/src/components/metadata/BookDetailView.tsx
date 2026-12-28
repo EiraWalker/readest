@@ -1,7 +1,9 @@
 import clsx from 'clsx';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 import React, { useState } from 'react';
 import {
   MdOutlineCloudDownload,
+  MdOutlineCloudDone,
   MdOutlineCloudUpload,
   MdOutlineDelete,
   MdOutlineDownloadForOffline,
@@ -17,6 +19,7 @@ import { openExternalUrl } from '@/utils/open';
 import { sanitizeHtml } from '@/utils/sanitize';
 import { getBookGoodreadsQuery, getGoodreadsSearchUrl } from '@/utils/goodreads';
 import { useTranslation } from '@/hooks/useTranslation';
+import { useBookFileSynced } from '@/hooks/useBookFileSynced';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useDefaultBookshelfCovers } from '@/hooks/useDefaultBookshelfCovers';
 import { useEnv } from '@/context/EnvContext';
@@ -33,6 +36,7 @@ import {
   getSeriesIndex,
 } from '@/utils/book';
 import { isFeedBook } from '@/services/rss/feedBookUrl';
+import { isAudiobook } from '@/utils/audiobook';
 import { saveSysSettings } from '@/helpers/settings';
 import BookCover from '@/components/BookCover';
 import BookCoverViewer, { useBookCoverViewer } from '@/components/BookCoverViewer';
@@ -80,6 +84,7 @@ const BookDetailView: React.FC<BookDetailViewProps> = ({
   onMetadataValueClick,
 }) => {
   const _ = useTranslation();
+  const fileSynced = useBookFileSynced(book);
   const { envConfig } = useEnv();
   const { settings } = useSettingsStore();
   const { skeuomorphicCovers } = useDefaultBookshelfCovers();
@@ -163,9 +168,17 @@ const BookDetailView: React.FC<BookDetailViewProps> = ({
               </button>
             )}
             {/* A feed book is fileless — there is nothing to push (#5307). */}
-            {book.downloadedAt && !isFeedBook(book) && onUpload && (
-              <button onClick={onUpload} title={_('Upload to Cloud')}>
-                <MdOutlineCloudUpload className='fill-base-content' />
+            {hasLocalFile && !isFeedBook(book) && !isAudiobook(book) && onUpload && (
+              <button
+                onClick={onUpload}
+                aria-label={_('Upload to Cloud')}
+                title={fileSynced ? _('Synced') : _('Upload to Cloud')}
+              >
+                {fileSynced ? (
+                  <MdOutlineCloudDone className='fill-base-content' />
+                ) : (
+                  <MdOutlineCloudUpload className='fill-base-content' />
+                )}
               </button>
             )}
             {onDownloadOffline && !book.absDownloadedAt && (
@@ -251,7 +264,7 @@ const BookDetailView: React.FC<BookDetailViewProps> = ({
                     onClick={onRefreshMetadata}
                   />
                 )}
-                {onShare && (
+                {onShare && !isPrivateS3Mode() && (
                   <MenuItem
                     noIcon
                     transient

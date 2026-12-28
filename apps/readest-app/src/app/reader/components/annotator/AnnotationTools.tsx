@@ -5,6 +5,7 @@ import { FiLink } from 'react-icons/fi';
 import { FiShare } from 'react-icons/fi';
 import { MdQrCode2 } from 'react-icons/md';
 import { FiImage } from 'react-icons/fi';
+import { FiMessageSquare } from 'react-icons/fi';
 import { PiHighlighterFill } from 'react-icons/pi';
 import { LuBookA, LuBookOpenText, LuBookPlus, LuScanSearch, LuSparkles } from 'react-icons/lu';
 import { BsPencilSquare } from 'react-icons/bs';
@@ -51,6 +52,12 @@ export const annotationToolButtons = createAnnotationToolButtons([
     label: _('Copy Link'),
     tooltip: _('Copy link to text after selection'),
     Icon: FiLink,
+  },
+  {
+    type: 'copyexplain',
+    label: _('Copy Explanation Prompt'),
+    tooltip: _('Copy a Chinese explanation prompt with the selected text and its source'),
+    Icon: FiMessageSquare,
   },
   {
     type: 'highlight',

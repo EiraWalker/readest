@@ -10,6 +10,7 @@ import {
 import { isWebAppPlatform } from '@/services/environment';
 import { getDailyUsage } from '@/services/translators/dailyUsage';
 import { getRuntimeConfig } from '@/services/runtimeConfig';
+import { getPrivateS3Identity, isPrivateS3Mode } from '@/services/sync/privateS3';
 
 interface Token {
   plan: UserPlan;
@@ -79,7 +80,9 @@ export const CLOUD_SYNC_REQUIRES_PREMIUM = true;
  * is on; flipping the switch off ungates every plan.
  */
 export const isCloudSyncAllowed = (plan: UserPlan, customizationPurchased: boolean): boolean =>
-  !CLOUD_SYNC_REQUIRES_PREMIUM || isCloudSyncInPlan(plan, customizationPurchased);
+  isPrivateS3Mode() ||
+  !CLOUD_SYNC_REQUIRES_PREMIUM ||
+  isCloudSyncInPlan(plan, customizationPurchased);
 
 /**
  * Plans that include the offline TTS audio cache — pre-downloading a book's
@@ -187,6 +190,7 @@ export const PREMIUM_PLANS: readonly UserPlan[] = ['plus', 'pro'];
  * window-injected config does not exist.
  */
 export const isSelfHosted = (): boolean =>
+  isPrivateS3Mode() ||
   getRuntimeConfig()?.selfHosted === true ||
   // `??` would stop at an empty string, so an explicitly blank SELF_HOSTED
   // would mask NEXT_PUBLIC_SELF_HOSTED. `||` falls through on empty too.
@@ -300,6 +304,7 @@ export const getDailyTranslationPlanData = (token: string) => {
 };
 
 export const getAccessToken = async (): Promise<string | null> => {
+  if (isPrivateS3Mode()) return null;
   // In browser context there might be two instances of supabase one in the app route
   // and the other in the pages route, and they might have different sessions
   // making the access token invalid for API calls. In that case we should use localStorage.
@@ -317,9 +322,14 @@ export const getAccessToken = async (): Promise<string | null> => {
  * outages, while {@link getAccessToken} returns null once the session expires
  * and can't refresh (#7827). It may be expired, so never send it to a server.
  */
-export const getSignedInToken = (): string | null => localStorage.getItem('token');
+export const getSignedInToken = (): string | null =>
+  isPrivateS3Mode() ? null : localStorage.getItem('token');
 
 export const getUserID = async (): Promise<string | null> => {
+  if (isPrivateS3Mode()) {
+    const { useSettingsStore } = await import('@/store/settingsStore');
+    return getPrivateS3Identity(useSettingsStore.getState().settings);
+  }
   if (isWebAppPlatform()) {
     const user = localStorage.getItem('user') ?? '{}';
     return JSON.parse(user).id ?? null;
