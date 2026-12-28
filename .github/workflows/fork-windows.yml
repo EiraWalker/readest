@@ -1,189 +1,198 @@
-name: Fork Windows Release
-run-name: Windows x64 - ${{ github.ref_name }}
+# Keep the enabled workflow ID on this fork. Build steps track upstream release.yml.
+name: Release Readest Private
 
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - '.github/workflows/fork-windows.yml'
-      - '.github/scripts/**'
-      - 'apps/readest-app/**'
-      - 'packages/**'
-      - 'patches/**'
-      - 'Cargo.*'
-      - 'package.json'
-      - 'pnpm-*'
-      - '.gitmodules'
+    branches: [main, 'release/private-s3-*']
+  workflow_dispatch:
+  release:
+    types: [published]
 
 permissions:
   contents: read
 
 concurrency:
-  group: fork-windows-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CI: 'true'
-  HUSKY: '0'
-  NEXT_TELEMETRY_DISABLED: '1'
+  group: private-s3-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
-  checks:
-    if: github.repository == 'EiraWalker/readest'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
-        with:
-          node-version: '24.13.0'
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @readest/readest-app setup-vendors
-      - run: pnpm format:check
-      - run: pnpm lint
-      - name: Completion watcher contract
-        shell: pwsh
-        run: ./.github/scripts/tests/watch-fork-ci.Tests.ps1
-      - name: Full unit suite
-        run: pnpm test --run --pool=threads --maxWorkers=2
-
-  windows:
-    if: github.repository == 'EiraWalker/readest'
-    runs-on: windows-2025
-    timeout-minutes: 90
-    outputs:
-      artifact-url: ${{ steps.artifact.outputs.artifact-url }}
+  build-tauri:
+    if: >-
+      github.repository == 'EiraWalker/readest' &&
+      (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v') &&
+        contains(github.event.release.tag_name, '-private-s3.'))
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - os: ubuntu-latest
+            release: android
+            arch: arm64
+            rust_target: aarch64-linux-android
+          - os: windows-latest
+            release: windows
+            arch: x86_64
+            rust_target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.config.os }}
+    timeout-minutes: ${{ matrix.config.release == 'android' && 110 || 90 }}
     env:
-      CARGO_BUILD_JOBS: '2'
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_RELEASE_DEBUG: '0'
-      NODE_OPTIONS: --max-old-space-size=4096
-      GOMAXPROCS: '2'
-      RAYON_NUM_THREADS: '2'
-      _LINK_: /DEBUG:NONE /INCREMENTAL:NO
+      NEXT_PUBLIC_PRIVATE_S3: 'true'
+      NEXT_PUBLIC_APP_PLATFORM: tauri
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
-        with:
-          node-version: '24.13.0'
-          cache: pnpm
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-        with:
-          toolchain: '1.99.0'
-          targets: x86_64-pc-windows-msvc
-      - name: Restore native build cache
-        id: native-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-            apps/readest-app/extensions/windows-thumbnail/target
-          key: readest-native-v2-windows-rust1.99.0-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '.github/scripts/fork-windows.ps1') }}-${{ github.sha }}
-          restore-keys: |
-            readest-native-v2-windows-rust1.99.0-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '.github/scripts/fork-windows.ps1') }}-
-            readest-native-v2-windows-rust1.99.0-
-      # Bootstrap from the first CI's dependency cache without overwriting it.
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
-        if: steps.native-cache.outputs.cache-matched-key == ''
-        with:
-          key: fork-windows-x64-release
-          save-if: 'false'
-      - name: Restore frontend build cache
-        id: frontend-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: apps/readest-app/.next/cache
-          key: readest-next-v1-windows-${{ hashFiles('pnpm-lock.yaml', 'apps/readest-app/next.config.mjs') }}-${{ github.sha }}
-          restore-keys: |
-            readest-next-v1-windows-${{ hashFiles('pnpm-lock.yaml', 'apps/readest-app/next.config.mjs') }}-
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @readest/readest-app setup-vendors
-      - name: Build unsigned release and stage downloads
-        shell: pwsh
-        run: ./.github/scripts/fork-windows.ps1
-      - name: Save native build cache
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-            apps/readest-app/extensions/windows-thumbnail/target
-          key: ${{ steps.native-cache.outputs.cache-primary-key }}
-      - name: Save frontend build cache
-        if: steps.frontend-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: apps/readest-app/.next/cache
-          key: ${{ steps.frontend-cache.outputs.cache-primary-key }}
-      - name: Upload build diagnostics
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: Readest-build-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ci-diagnostics/
-          if-no-files-found: warn
-          retention-days: 7
-      - name: Upload Windows release
-        id: artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: Readest-windows-x64-${{ github.sha }}
-          path: ci-dist/
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 6
-      - name: Download link
-        shell: pwsh
-        env:
-          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
-        run: |
-          "## Windows x64 Release" >> $env:GITHUB_STEP_SUMMARY
-          "Source: ``$env:GITHUB_SHA``" >> $env:GITHUB_STEP_SUMMARY
-          "[Download EXE and installer]($env:ARTIFACT_URL) (7 days)" >> $env:GITHUB_STEP_SUMMARY
 
-  completion:
-    if: always() && github.repository == 'EiraWalker/readest'
-    needs: [checks, windows]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Write completion signal
-        shell: python
-        env:
-          JOB_RESULTS: ${{ toJSON(needs) }}
-          ARTIFACT_URL: ${{ needs.windows.outputs.artifact-url }}
-        run: |
-          import datetime, json, os, pathlib
-          jobs = json.loads(os.environ['JOB_RESULTS'])
-          results = {name: job['result'] for name, job in jobs.items()}
-          conclusion = ('success' if all(x == 'success' for x in results.values())
-                        else 'cancelled' if 'cancelled' in results.values() else 'failure')
-          signal = dict(repository=os.environ['GITHUB_REPOSITORY'],
-                        runId=int(os.environ['GITHUB_RUN_ID']),
-                        attempt=int(os.environ['GITHUB_RUN_ATTEMPT']),
-                        commit=os.environ['GITHUB_SHA'], ref=os.environ['GITHUB_REF'],
-                        conclusion=conclusion, jobs=results,
-                        artifactUrl=os.environ['ARTIFACT_URL'],
-                        recordedAt=datetime.datetime.now(datetime.timezone.utc).isoformat())
-          pathlib.Path('completion.json').write_text(json.dumps(signal, indent=2))
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              summary.write(f"## CI completion: {conclusion}\n\n```json\n{json.dumps(signal, indent=2)}\n```\n")
-      - name: Publish completion signal
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: initialize git submodules
+        run: git submodule update --init --recursive
+
+      - name: setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: setup node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
         with:
-          name: Readest-ci-result-${{ github.run_id }}-${{ github.run_attempt }}
-          path: completion.json
-          retention-days: 7
+          node-version: 24
+          cache: pnpm
+
+      - name: setup Java (for Android build only)
+        if: matrix.config.release == 'android'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: setup Android SDK (for Android build only)
+        if: matrix.config.release == 'android'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          # The legacy `tools` package (part of the action's default) no longer
+          # exists in the SDK repository and makes sdkmanager fail.
+          packages: 'platform-tools'
+
+      - name: install NDK (for Android build only)
+        if: matrix.config.release == 'android'
+        run: sdkmanager "ndk;28.2.13676358"
+
+      - name: install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: copy pdfjs-dist and simplecc-dist to public directory
+        run: pnpm --filter @readest/readest-app setup-vendors
+
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: ${{ matrix.config.rust_target }}
+
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          key: ${{ matrix.config.os }}-${{ matrix.config.release }}-${{ matrix.config.arch }}-cargo
+
+      - name: initialize Android project
+        if: matrix.config.release == 'android'
+        working-directory: apps/readest-app
+        run: |
+          rm -rf src-tauri/gen/android
+          pnpm tauri android init
+          pnpm tauri icon ../../data/icons/readest-book.png
+          git restore --worktree -- src-tauri/gen/android src-tauri/icons
+
+      - name: configure Android signing
+        if: matrix.config.release == 'android'
+        env:
+          PUBLISH: ${{ github.event_name == 'release' }}
+          KEY_ALIAS: ${{ github.event_name == 'release' && secrets.PRIVATE_S3_ANDROID_KEY_ALIAS || '' }}
+          KEY_PASSWORD: ${{ github.event_name == 'release' && secrets.PRIVATE_S3_ANDROID_KEY_PASSWORD || '' }}
+          KEY_BASE64: ${{ github.event_name == 'release' && secrets.PRIVATE_S3_ANDROID_KEY_BASE64 || '' }}
+        run: |
+          set -euo pipefail
+          key_file="$RUNNER_TEMP/private-s3-android.jks"
+          if [ "$PUBLISH" = true ]; then
+            : "${KEY_ALIAS:?Missing fork Android release key alias}"
+            : "${KEY_PASSWORD:?Missing fork Android release key password}"
+            : "${KEY_BASE64:?Missing fork Android release keystore}"
+            printf '%s' "$KEY_BASE64" | base64 -d > "$key_file"
+          else
+            KEY_ALIAS=readest-ci
+            KEY_PASSWORD=$(openssl rand -hex 24)
+            keytool -genkeypair -keystore "$key_file" -storepass "$KEY_PASSWORD" -keypass "$KEY_PASSWORD" \
+              -alias "$KEY_ALIAS" -dname 'CN=Readest Private CI' -keyalg RSA -keysize 2048 -validity 30
+          fi
+          printf 'keyAlias=%s\npassword=%s\nstoreFile=%s\n' "$KEY_ALIAS" "$KEY_PASSWORD" "$key_file" \
+            > apps/readest-app/src-tauri/gen/android/keystore.properties
+
+      - name: build Android APK
+        if: matrix.config.release == 'android'
+        timeout-minutes: 90
+        working-directory: apps/readest-app
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: |
+          set -euo pipefail
+          pnpm tauri android build -t aarch64 --apk \
+            --config src-tauri/tauri.private-s3.conf.json \
+            --config src-tauri/tauri.private-s3.android.conf.json
+          apk=src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
+          test -f "$apk"
+          test "$(apkanalyzer manifest application-id "$apk")" = com.bilingify.readest.private
+          unzip -Z1 "$apk" | awk -F/ '$1 == "lib" && NF > 2 { abi[$2] = 1 } END { exit !(abi["arm64-v8a"] && length(abi) == 1) }'
+          mkdir -p ../../dist-private
+          version=$(node -p 'require("./package.json").version')
+          cp "$apk" "../../dist-private/Readest_Private_${version}_arm64.apk"
+
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        if: matrix.config.release == 'windows'
+        env:
+          NODE_OPTIONS: '--max-old-space-size=8192'
+        with:
+          projectPath: apps/readest-app
+          tauriScript: pnpm tauri
+          args: --target x86_64-pc-windows-msvc --config src-tauri/tauri.private-s3.conf.json --bundles nsis
+          retryAttempts: 2
+
+      - name: stage Windows installer and portable ZIP
+        if: matrix.config.release == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-private
+          version=$(node -p 'require("./apps/readest-app/package.json").version')
+          output=target/x86_64-pc-windows-msvc/release
+          cp "$output"/bundle/nsis/*-setup.exe "dist-private/Readest_Private_${version}_x64-setup.exe"
+          mkdir -p portable
+          cp "$output/readest-private.exe" portable/
+          cat > 'portable/Start Readest Private.cmd' <<'CMD'
+          @echo off
+          setlocal
+          set "WEBVIEW2_USER_DATA_FOLDER=%~dp0WebView2"
+          start "" /D "%~dp0" "%~dp0readest-private.exe"
+          endlocal
+          CMD
+          powershell.exe -NoProfile -Command "Compress-Archive -Path portable/* -DestinationPath dist-private/Readest_Private_${version}_x64-portable.zip"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: readest-private-${{ matrix.config.release }}-${{ matrix.config.arch }}
+          path: dist-private/*
+          if-no-files-found: error
+
+  publish:
+    needs: build-tauri
+    if: >-
+      github.repository == 'EiraWalker/readest' && github.event_name == 'release' &&
+      startsWith(github.event.release.tag_name, 'v') &&
+      contains(github.event.release.tag_name, '-private-s3.')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: readest-private-*
+          merge-multiple: true
+          path: dist-private
+      - name: upload to the fork's GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: .github/scripts/retry.sh gh release upload --repo "$GITHUB_REPOSITORY" "$RELEASE_TAG" dist-private/* --clobber

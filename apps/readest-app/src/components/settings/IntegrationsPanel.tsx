@@ -9,6 +9,7 @@ import {
   RiBook3Line,
   RiBookmark3Line,
   RiFileList3Line,
+  RiMarkdownLine,
   RiDiscordLine,
   RiSendPlaneLine,
   RiWifiLine,
@@ -19,12 +20,14 @@ import {
   RiMicrosoftLine,
   RiAppleLine,
   RiHeadphoneLine,
+  RiBookShelfLine,
+  RiAlertLine,
+  RiInformationLine,
 } from 'react-icons/ri';
 import { useAppRouter } from '@/hooks/useAppRouter';
 import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
 import { useTranslation } from '@/hooks/useTranslation';
-import { useKeyDownActions } from '@/hooks/useKeyDownActions';
 import { useQuotaStats } from '@/hooks/useQuotaStats';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useCustomOPDSStore } from '@/store/customOPDSStore';
@@ -35,6 +38,7 @@ import { CatalogManager } from '@/app/opds/components/CatalogManager';
 import { saveSysSettings } from '@/helpers/settings';
 import { isCloudSyncAllowed } from '@/utils/access';
 import { isTauriAppPlatform, isWebAppPlatform } from '@/services/environment';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 import {
   getLocalSendAlias,
   isLocalSendEnabled,
@@ -48,11 +52,13 @@ import { navigateToLogin, navigateToProfile } from '@/utils/nav';
 import { eventDispatcher } from '@/utils/event';
 import ABSForm from './integrations/ABSForm';
 import BookOrbitForm from './integrations/BookOrbitForm';
+import GrimmoryForm from './integrations/GrimmoryForm';
 import KOSyncForm from './integrations/KOSyncForm';
 import ReadwiseForm from './integrations/ReadwiseForm';
 import HardcoverForm from './integrations/HardcoverForm';
 import PageboundForm from './integrations/PageboundForm';
 import NotionForm from './integrations/NotionForm';
+import ObsidianForm from './integrations/ObsidianForm';
 import SendToReadestForm from './integrations/SendToReadestForm';
 import LocalSendForm from './integrations/LocalSendForm';
 import WebDAVForm from './integrations/WebDAVForm';
@@ -76,12 +82,16 @@ import {
 } from '@/services/sync/cloudSyncProvider';
 import type { FileSyncBackendKind } from '@/services/sync/file/providerRegistry';
 import { canBackendRun } from '@/services/sync/file/runLibrarySync';
+import { getConnectorHealth } from '@/services/sync/dataFlow/log';
+import DataFlowPage from './integrations/DataFlowPage';
+import { useFlowConnectors, useFlowState } from './integrations/useFlowConnectors';
 import SubPageHeader from './SubPageHeader';
 import { BoxedList, NavigationRow, SectionTitle, SettingLabel, Tips } from './primitives';
 
 type SubPage =
   | 'kosync'
   | 'bookorbit'
+  | 'grimmory'
   | 'webdav'
   | 'gdrive'
   | 's3'
@@ -92,10 +102,12 @@ type SubPage =
   | 'hardcover'
   | 'pagebound'
   | 'notion'
+  | 'obsidian'
   | 'opds'
   | 'audiobookshelf'
   | 'send'
   | 'localsend'
+  | 'data-flow'
   | null;
 
 /**
@@ -111,6 +123,7 @@ type SubPage =
  * inlining the chassis.
  */
 const IntegrationsPanel: React.FC = () => {
+  const privateS3 = isPrivateS3Mode();
   const _ = useTranslation();
   const router = useAppRouter();
   const { envConfig, appService } = useEnv();
@@ -168,6 +181,15 @@ const IntegrationsPanel: React.FC = () => {
     : undefined;
 
   const [subPage, setSubPage] = useState<SubPage>(null);
+  // Signed out goes straight to sign-in: /user would show "Loading profile..."
+  // before bouncing to /auth (#7755).
+  const openPremiumProvider = (page: SubPage) => {
+    if (isCloudSyncPremium) setSubPage(page);
+    else if (user) navigateToProfile(router);
+    else navigateToLogin(router);
+  };
+  const flowConnectors = useFlowConnectors();
+  const flowState = useFlowState();
 
   // Hydrate the OPDS store from settings so the row's catalog count is
   // accurate on first open. Without this the store starts empty and the
@@ -184,20 +206,6 @@ const IntegrationsPanel: React.FC = () => {
     void useABSServerStore.getState().loadABSServers(envConfig);
   }, [envConfig]);
 
-  // Android Back / Esc: when any integrations sub-page (KOSync, WebDAV,
-  // Readwise, Hardcover, OPDS, Send-to-Readest) is open, intercept and
-  // step back to the integrations list instead of letting <Dialog>'s
-  // listener close the whole Settings dialog. The hook registers its
-  // sync `native-key-down` listener *after* <Dialog>'s, and
-  // `dispatchSync` walks listeners LIFO — so this one claims Back first
-  // when enabled and `return true` consumes the event. When subPage is
-  // null the hook is disabled and Back falls through to close the dialog
-  // as before.
-  useKeyDownActions({
-    enabled: subPage !== null,
-    onCancel: () => setSubPage(null),
-  });
-
   const toggleDiscordPresence = () => {
     const discordRichPresenceEnabled = !settings.discordRichPresenceEnabled;
     saveSysSettings(envConfig, 'discordRichPresenceEnabled', discordRichPresenceEnabled);
@@ -212,6 +220,10 @@ const IntegrationsPanel: React.FC = () => {
   // stick to the next open. Recognised values match the SubPage union.
   useEffect(() => {
     if (!requestedSubPage) return;
+    if (privateS3 && (requestedSubPage === 'send' || requestedSubPage === 'readest-cloud')) {
+      setRequestedSubPage(null);
+      return;
+    }
     const isCloudRequest =
       requestedSubPage === 'webdav' ||
       requestedSubPage === 'gdrive' ||
@@ -229,6 +241,7 @@ const IntegrationsPanel: React.FC = () => {
     if (
       requestedSubPage === 'kosync' ||
       requestedSubPage === 'bookorbit' ||
+      requestedSubPage === 'grimmory' ||
       requestedSubPage === 'webdav' ||
       requestedSubPage === 'gdrive' ||
       requestedSubPage === 's3' ||
@@ -249,7 +262,7 @@ const IntegrationsPanel: React.FC = () => {
       setSubPage('gdrive');
     }
     setRequestedSubPage(null);
-  }, [requestedSubPage, setRequestedSubPage, isCloudSyncPremium, userProfilePlan]);
+  }, [requestedSubPage, setRequestedSubPage, isCloudSyncPremium, userProfilePlan, privateS3]);
 
   // Sub-page wrapper matches the list-view's `my-4 w-full` so the
   // SubPageHeader's "Integrations" label lands at the exact same Y position
@@ -273,6 +286,12 @@ const IntegrationsPanel: React.FC = () => {
         <BookOrbitForm onBack={() => setSubPage(null)} />
       </div>
     );
+  if (subPage === 'grimmory')
+    return (
+      <div className='my-4 w-full'>
+        <GrimmoryForm onBack={() => setSubPage(null)} />
+      </div>
+    );
   if (subPage === 'webdav')
     return (
       <div className='my-4 w-full'>
@@ -294,9 +313,13 @@ const IntegrationsPanel: React.FC = () => {
                 })}
               </li>
               <li>
-                {_(
-                  'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
-                )}
+                {privateS3
+                  ? _(
+                      'App settings, reading statistics, and dictionaries sync with your private S3 storage.',
+                    )
+                  : _(
+                      'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
+                    )}
               </li>
             </Tips>
           </div>
@@ -324,9 +347,13 @@ const IntegrationsPanel: React.FC = () => {
                 })}
               </li>
               <li>
-                {_(
-                  'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
-                )}
+                {privateS3
+                  ? _(
+                      'App settings, reading statistics, and dictionaries sync with your private S3 storage.',
+                    )
+                  : _(
+                      'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
+                    )}
               </li>
             </Tips>
           </div>
@@ -356,9 +383,13 @@ const IntegrationsPanel: React.FC = () => {
             }
             {
               <li>
-                {_(
-                  'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
-                )}
+                {privateS3
+                  ? _(
+                      'App settings, reading statistics, and dictionaries sync with your private S3 storage.',
+                    )
+                  : _(
+                      'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
+                    )}
               </li>
             }
             {
@@ -398,9 +429,13 @@ const IntegrationsPanel: React.FC = () => {
                 })}
               </li>
               <li>
-                {_(
-                  'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
-                )}
+                {privateS3
+                  ? _(
+                      'App settings, reading statistics, and dictionaries sync with your private S3 storage.',
+                    )
+                  : _(
+                      'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
+                    )}
               </li>
             </Tips>
           </div>
@@ -428,16 +463,20 @@ const IntegrationsPanel: React.FC = () => {
                 })}
               </li>
               <li>
-                {_(
-                  'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
-                )}
+                {privateS3
+                  ? _(
+                      'App settings, reading statistics, and dictionaries sync with your private S3 storage.',
+                    )
+                  : _(
+                      'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
+                    )}
               </li>
             </Tips>
           </div>
         )}
       </div>
     );
-  if (subPage === 'readest-cloud')
+  if (!privateS3 && subPage === 'readest-cloud')
     return (
       <div className='my-4 w-full'>
         <SubPageHeader
@@ -479,6 +518,12 @@ const IntegrationsPanel: React.FC = () => {
         <NotionForm onBack={() => setSubPage(null)} />
       </div>
     );
+  if (subPage === 'obsidian')
+    return (
+      <div className='my-4 w-full'>
+        <ObsidianForm onBack={() => setSubPage(null)} />
+      </div>
+    );
   if (subPage === 'opds')
     return (
       <div className='my-4 w-full'>
@@ -497,12 +542,23 @@ const IntegrationsPanel: React.FC = () => {
         <ABSForm onBack={() => setSubPage(null)} />
       </div>
     );
-  if (subPage === 'send')
+  if (subPage === 'data-flow')
+    return <DataFlowPage onBack={() => setSubPage(null)} onOpenSettings={setSubPage} />;
+
+  if (!privateS3 && subPage === 'send')
     return (
       <div className='my-4 w-full'>
         <SendToReadestForm onBack={() => setSubPage(null)} />
       </div>
     );
+
+  const flowProblems = flowConnectors.filter(
+    ({ id }) => getConnectorHealth(flowState, id) === 'failed',
+  ).length;
+  const flowLabel =
+    flowProblems > 0
+      ? `${_('Data Flow')}: ${_('Needs attention')}: ${flowProblems}`
+      : _('Data Flow');
 
   const koSyncStatus = settings.kosync?.enabled
     ? settings.kosync.username
@@ -516,6 +572,10 @@ const IntegrationsPanel: React.FC = () => {
       : _('Connected')
     : _('Not connected');
 
+  const grimmoryStatus = settings.grimmory?.enabled
+    ? _('Connected as {{user}}', { user: settings.grimmory.username })
+    : _('Not connected');
+
   const readwiseStatus = settings.readwise?.enabled ? _('Connected') : _('Not connected');
   const hardcoverStatus = settings.hardcover?.enabled ? _('Connected') : _('Not connected');
   const pageboundStatus =
@@ -526,6 +586,8 @@ const IntegrationsPanel: React.FC = () => {
     settings.notion?.enabled && settings.notion.accessToken && settings.notion.databaseId
       ? _('Connected')
       : _('Not connected');
+  const obsidianStatus =
+    settings.obsidian?.enabled && settings.obsidian.folder ? _('On') : _('Off');
 
   // Cloud sync providers are independently selectable (#5062): any subset of
   // {Readest Cloud, WebDAV, Google Drive, S3, OneDrive, iCloud} can sync the
@@ -569,8 +631,7 @@ const IntegrationsPanel: React.FC = () => {
   const s3Configured = !!(
     settings.s3?.endpoint &&
     settings.s3?.bucket &&
-    settings.s3?.accessKeyId &&
-    settings.s3?.secretAccessKey
+    (settings.s3?.credentialRef || (settings.s3?.accessKeyId && settings.s3?.secretAccessKey))
   );
   const s3Status = getThirdPartyRowStatus(_, {
     enabled: !!settings.s3?.enabled,
@@ -630,7 +691,23 @@ const IntegrationsPanel: React.FC = () => {
   return (
     <div className='my-4 w-full space-y-6'>
       <div className='w-full px-4'>
-        <h2 className='mb-1.5 text-lg font-semibold tracking-tight'>{_('Integrations')}</h2>
+        <div className='mb-1.5 flex items-center justify-between gap-2'>
+          <h2 className='text-lg font-semibold tracking-tight'>{_('Integrations')}</h2>
+          <button
+            type='button'
+            title={flowLabel}
+            aria-label={flowLabel}
+            onClick={() => setSubPage('data-flow')}
+            className='btn btn-ghost touch-target h-8 min-h-8 shrink-0 gap-1 rounded-full px-1.5 font-normal'
+          >
+            {flowProblems > 0 ? (
+              <RiAlertLine aria-hidden='true' className='h-4 w-4' />
+            ) : (
+              <RiInformationLine aria-hidden='true' className='h-4 w-4' />
+            )}
+            {flowProblems > 0 && <span className='text-sm tabular-nums'>{flowProblems}</span>}
+          </button>
+        </div>
         <p className='text-base-content/70 text-sm leading-relaxed'>
           {_('Connect Readest to external services for sync, highlights, and catalogs.')}
         </p>
@@ -673,6 +750,12 @@ const IntegrationsPanel: React.FC = () => {
               onClick={() => setSubPage('bookorbit')}
             />
             <IntegrationRow
+              icon={RiBookShelfLine}
+              title={_('Grimmory')}
+              status={grimmoryStatus}
+              onClick={() => setSubPage('grimmory')}
+            />
+            <IntegrationRow
               icon={RiBookReadLine}
               title={_('Readwise')}
               status={readwiseStatus}
@@ -699,28 +782,49 @@ const IntegrationsPanel: React.FC = () => {
               status={notionStatus}
               onClick={() => setSubPage('notion')}
             />
+            {/* Writes into a local vault folder: desktop and Android only for now. */}
+            {(appService?.isDesktopApp || appService?.isAndroidApp) && (
+              <IntegrationRow
+                icon={RiMarkdownLine}
+                title={_('Obsidian')}
+                status={obsidianStatus}
+                onClick={() => setSubPage('obsidian')}
+              />
+            )}
           </div>
         </div>
       </div>
 
       <div className='w-full' data-setting-id='settings.integrations.cloudSync'>
         <SectionTitle className='mb-2'>{_('Cloud Sync')}</SectionTitle>
+        {privateS3 && (
+          <div className='mb-3'>
+            <BoxedList>
+              <NavigationRow
+                title={_('Manage Sync')}
+                onClick={() => router.push('/user?section=sync')}
+              />
+            </BoxedList>
+          </div>
+        )}
         <div className='card eink-bordered border-base-200 bg-base-100 overflow-hidden border'>
           <div
             className='divide-base-200 divide-y'
             role='group'
             aria-label={_('Cloud sync providers')}
           >
-            <CloudProviderRow
-              icon={RiCloudFill}
-              title={_('Readest Cloud')}
-              status={readestStatus}
-              checked={!!user && readestEnabled}
-              canToggle={!!user}
-              onToggle={(next) => toggleCloudProvider('readest', next)}
-              onOpen={() => (user ? setSubPage('readest-cloud') : navigateToLogin(router))}
-              toggleLabel={_('Sync with Readest Cloud')}
-            />
+            {!privateS3 && (
+              <CloudProviderRow
+                icon={RiCloudFill}
+                title={_('Readest Cloud')}
+                status={readestStatus}
+                checked={!!user && readestEnabled}
+                canToggle={!!user}
+                onToggle={(next) => toggleCloudProvider('readest', next)}
+                onOpen={() => (user ? setSubPage('readest-cloud') : navigateToLogin(router))}
+                toggleLabel={_('Sync with Readest Cloud')}
+              />
+            )}
             {/* Third-party providers are premium: every row carries the tier
                 badge; on a free plan the checkbox is disabled and opening a
                 row routes to the upgrade page instead of the config sub-page. */}
@@ -741,9 +845,7 @@ const IntegrationsPanel: React.FC = () => {
                   isEnabled: !!settings.googleDrive?.enabled,
                 })}
                 onToggle={(next) => toggleCloudProvider('gdrive', next)}
-                onOpen={() =>
-                  isCloudSyncPremium ? setSubPage('gdrive') : navigateToProfile(router)
-                }
+                onOpen={() => openPremiumProvider('gdrive')}
                 toggleLabel={_('Sync with Google Drive')}
               />
             )}
@@ -759,7 +861,7 @@ const IntegrationsPanel: React.FC = () => {
                 isEnabled: !!settings.webdav?.enabled,
               })}
               onToggle={(next) => toggleCloudProvider('webdav', next)}
-              onOpen={() => (isCloudSyncPremium ? setSubPage('webdav') : navigateToProfile(router))}
+              onOpen={() => openPremiumProvider('webdav')}
               toggleLabel={_('Sync with WebDAV')}
             />
             <CloudProviderRow
@@ -774,7 +876,7 @@ const IntegrationsPanel: React.FC = () => {
                 isEnabled: !!settings.s3?.enabled,
               })}
               onToggle={(next) => toggleCloudProvider('s3', next)}
-              onOpen={() => (isCloudSyncPremium ? setSubPage('s3') : navigateToProfile(router))}
+              onOpen={() => openPremiumProvider('s3')}
               toggleLabel={_('Sync with S3')}
             />
             {(appService?.isDesktopApp ||
@@ -794,9 +896,7 @@ const IntegrationsPanel: React.FC = () => {
                   isEnabled: !!settings.onedrive?.enabled,
                 })}
                 onToggle={(next) => toggleCloudProvider('onedrive', next)}
-                onOpen={() =>
-                  isCloudSyncPremium ? setSubPage('onedrive') : navigateToProfile(router)
-                }
+                onOpen={() => openPremiumProvider('onedrive')}
                 toggleLabel={_('Sync with OneDrive')}
               />
             )}
@@ -813,9 +913,7 @@ const IntegrationsPanel: React.FC = () => {
                   isEnabled: !!settings.icloud?.enabled,
                 })}
                 onToggle={(next) => toggleCloudProvider('icloud', next)}
-                onOpen={() =>
-                  isCloudSyncPremium ? setSubPage('icloud') : navigateToProfile(router)
-                }
+                onOpen={() => openPremiumProvider('icloud')}
                 toggleLabel={_('Sync with iCloud')}
               />
             )}
@@ -830,9 +928,13 @@ const IntegrationsPanel: React.FC = () => {
                 )}
               </li>
               <li>
-                {_(
-                  'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
-                )}
+                {privateS3
+                  ? _(
+                      'App settings, reading statistics, and dictionaries sync with your private S3 storage.',
+                    )
+                  : _(
+                      'App settings, reading statistics, and dictionaries still sync through your Readest account while signed in.',
+                    )}
               </li>
             </Tips>
           </div>
@@ -855,12 +957,14 @@ const IntegrationsPanel: React.FC = () => {
               status={absStatus}
               onClick={() => setSubPage('audiobookshelf')}
             />
-            <IntegrationRow
-              icon={RiSendPlaneLine}
-              title={_('Send to Readest')}
-              status={_('Email books to your library')}
-              onClick={() => setSubPage('send')}
-            />
+            {!privateS3 && (
+              <IntegrationRow
+                icon={RiSendPlaneLine}
+                title={_('Send to Readest')}
+                status={_('Email books to your library')}
+                onClick={() => setSubPage('send')}
+              />
+            )}
           </div>
         </div>
       </div>

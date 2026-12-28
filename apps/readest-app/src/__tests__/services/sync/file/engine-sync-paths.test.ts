@@ -1,6 +1,8 @@
+// @vitest-environment happy-dom
 import { describe, expect, test, vi } from 'vitest';
 
 import type { Book, BookConfig } from '@/types/book';
+import type { ProgressHandler } from '@/utils/transfer';
 import { FileSyncEngine } from '@/services/sync/file/engine';
 import { FileSyncError, type FileSyncProvider } from '@/services/sync/file/provider';
 import type { LocalStore } from '@/services/sync/file/localStore';
@@ -51,6 +53,7 @@ const fakeStore = (opts: Partial<LocalStore> = {}): LocalStore => ({
   loadConfig: opts.loadConfig ?? (async () => null),
   saveBookConfig: opts.saveBookConfig ?? (async () => {}),
   loadBookFile: opts.loadBookFile ?? (async () => null),
+  getBookFileMD5: opts.getBookFileMD5,
   resolveLocalBookPath: opts.resolveLocalBookPath ?? (async () => null),
   saveBookFile: opts.saveBookFile ?? (async () => {}),
   prepareLocalBookPath: opts.prepareLocalBookPath ?? (async () => '/local/dst'),
@@ -63,6 +66,85 @@ const fakeStore = (opts: Partial<LocalStore> = {}): LocalStore => ({
 });
 
 describe('FileSyncEngine.pushBookFile — streaming upload', () => {
+  test('manual native content checks use fresh full digests without buffering either book', async () => {
+    const loadBookFile = vi.fn(async () => null);
+    const readBinary = vi.fn(async () => null);
+    const uploadStream = vi.fn(async () => true);
+    const getBookFileMD5 = vi.fn(async () => 'changed-local-digest');
+    const readFileMD5 = vi.fn(async () => 'verified-remote-digest');
+    const provider = {
+      ...fakeProvider({
+        head: async () => ({ size: 1024, etag: 'opaque-version' }),
+        readBinary,
+        uploadStream,
+      }),
+      readFileMD5,
+    };
+    const engine = new FileSyncEngine(
+      provider,
+      fakeStore({
+        getBookFileMD5,
+        loadBookFile,
+        resolveLocalBookPath: async () => ({ path: '/local/large.pdf', size: 1024 }),
+      }),
+    );
+    expect(await engine.pushBookFile(makeBook('digest'), { verifyContent: true })).toEqual({
+      uploaded: true,
+    });
+    getBookFileMD5.mockResolvedValueOnce('verified-remote-digest');
+    expect(await engine.pushBookFile(makeBook('digest'), { verifyContent: true })).toEqual({
+      uploaded: false,
+      reason: 'remote-matches',
+    });
+    expect(getBookFileMD5).toHaveBeenCalledTimes(2);
+    expect(loadBookFile).not.toHaveBeenCalled();
+    expect(readBinary).not.toHaveBeenCalled();
+    expect(uploadStream).toHaveBeenCalledTimes(1);
+  });
+  test('manual streaming uploads detect same-size changes and preserve a failed verification as failure', async () => {
+    const bytes = new Uint8Array([7, 8, 9]).buffer;
+    const uploadStream = vi.fn(async () => true);
+    const readBinary = vi.fn(async () => new Uint8Array([7, 0, 9]).buffer);
+    const engine = new FileSyncEngine(
+      fakeProvider({ head: async () => ({ size: 3 }), readBinary, uploadStream }),
+      fakeStore({
+        resolveLocalBookPath: async () => ({ path: '/local/book.epub', size: 3 }),
+        loadBookFile: async () => ({ bytes, size: 3 }),
+      }),
+    );
+    expect(await engine.pushBookFile(makeBook('stream-manual'), { verifyContent: true })).toEqual({
+      uploaded: true,
+    });
+    expect(uploadStream).toHaveBeenCalledTimes(1);
+    readBinary.mockRejectedValueOnce(new FileSyncError('Offline', 'NETWORK'));
+    await expect(
+      engine.pushBookFile(makeBook('stream-manual'), { verifyContent: true }),
+    ).rejects.toMatchObject({ code: 'NETWORK' });
+    expect(uploadStream).toHaveBeenCalledTimes(1);
+  });
+  test('manual upload replaces same-size changed content and skips only verified identical bytes', async () => {
+    let remote = new Uint8Array([1, 2, 3]).buffer;
+    const local = new Uint8Array([1, 9, 3]).buffer;
+    const writeBinary = vi.fn(async (_path: string, bytes: ArrayBuffer) => {
+      remote = bytes;
+    });
+    const engine = new FileSyncEngine(
+      fakeProvider({
+        head: async () => ({ size: 3 }),
+        readBinary: async () => remote,
+        writeBinary,
+      }),
+      fakeStore({ loadBookFile: async () => ({ size: 3, bytes: local }) }),
+    );
+    const book = makeBook('manual');
+    expect(await engine.pushBookFile(book, { verifyContent: true })).toEqual({ uploaded: true });
+    expect([...new Uint8Array(remote)]).toEqual([1, 9, 3]);
+    expect(await engine.pushBookFile(book, { verifyContent: true })).toEqual({
+      uploaded: false,
+      reason: 'remote-matches',
+    });
+    expect(writeBinary).toHaveBeenCalledTimes(1);
+  });
   test('retries a rejected stream and preserves its final diagnostic', async () => {
     const failure = new FileSyncError('Server storage full', 'UNKNOWN', 507);
     const uploadStream = vi.fn().mockRejectedValue(failure);
@@ -83,13 +165,17 @@ describe('FileSyncEngine.pushBookFile — streaming upload', () => {
       resolveLocalBookPath: async () => ({ path: '/local/x.epub', size: 100 }),
     });
 
-    const res = await new FileSyncEngine(provider, store).pushBookFile(makeBook('h1'));
+    const onProgress = vi.fn();
+    const res = await new FileSyncEngine(provider, store).pushBookFile(makeBook('h1'), {
+      onProgress,
+    });
 
     expect(res).toEqual({ uploaded: true });
     expect(uploadStream).toHaveBeenCalledTimes(1);
     expect(uploadStream).toHaveBeenCalledWith(
       expect.stringContaining('/Readest/books/h1/'),
       '/local/x.epub',
+      onProgress,
     );
   });
 
@@ -107,19 +193,30 @@ describe('FileSyncEngine.pushBookFile — streaming upload', () => {
   });
 
   test('retries the stream once before failing', async () => {
+    const onProgress = vi.fn();
+    const progress = { progress: 25, total: 100, transferSpeed: 25 };
     const uploadStream = vi
-      .fn<(remotePath: string, localPath: string) => Promise<boolean>>()
+      .fn<
+        (remotePath: string, localPath: string, onProgress?: ProgressHandler) => Promise<boolean>
+      >()
       .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(true);
+      .mockImplementationOnce(async (_remote, _local, report) => {
+        report?.(progress);
+        return true;
+      });
     const provider = fakeProvider({ head: async () => null, uploadStream });
     const store = fakeStore({
       resolveLocalBookPath: async () => ({ path: '/local/x.epub', size: 100 }),
     });
 
-    const res = await new FileSyncEngine(provider, store).pushBookFile(makeBook('h1'));
+    const res = await new FileSyncEngine(provider, store).pushBookFile(makeBook('h1'), {
+      onProgress,
+    });
 
     expect(res).toEqual({ uploaded: true });
     expect(uploadStream).toHaveBeenCalledTimes(2);
+    expect(uploadStream.mock.calls.every((call) => call[2] === onProgress)).toBe(true);
+    expect(onProgress).toHaveBeenCalledWith(progress);
   });
 });
 
@@ -1162,5 +1259,48 @@ describe('FileSyncEngine — ensureDir session cache', () => {
     // Three book pushes race to ensure /Readest, but the in-flight lock collapses
     // them to a single create.
     expect(maxInFlightReadest).toBe(1);
+  });
+
+  describe('pullBookConfig', () => {
+    const remote = (config: Partial<BookConfig>, booknotes: BookConfig['booknotes'] = []) => ({
+      readText: async () =>
+        JSON.stringify({
+          schemaVersion: 1,
+          bookHash: 'h1',
+          metaHash: 'm1',
+          updatedAt: 100,
+          writerDeviceId: 'other',
+          config: { updatedAt: 100, ...config },
+          booknotes,
+        }),
+    });
+    const pull = (provider: Partial<FileSyncProvider>, local: BookConfig) =>
+      new FileSyncEngine(fakeProvider(provider), fakeStore()).pullBookConfig(makeBook('h1'), local);
+
+    test('says nothing changed when the remote holds what this device has', async () => {
+      const note = { id: 'n1', type: 'annotation', cfi: 'c', updatedAt: 5 } as never;
+      const local = { updatedAt: 100, location: 'epubcfi(/6/4)', booknotes: [note] } as BookConfig;
+
+      const result = await pull(remote({ location: 'epubcfi(/6/4)' }, [note]), local);
+
+      expect(result).toMatchObject({ applied: true, changed: false });
+    });
+
+    test('says something changed when the remote moved the reading position', async () => {
+      const local = { updatedAt: 1, location: 'epubcfi(/6/4)', booknotes: [] } as BookConfig;
+
+      const result = await pull(remote({ location: 'epubcfi(/6/8)' }), local);
+
+      expect(result).toMatchObject({ applied: true, changed: true });
+    });
+
+    test('says something changed when the remote brought a note', async () => {
+      const note = { id: 'n1', type: 'annotation', cfi: 'c', updatedAt: 5 } as never;
+      const local = { updatedAt: 100, location: 'epubcfi(/6/4)', booknotes: [] } as BookConfig;
+
+      const result = await pull(remote({ location: 'epubcfi(/6/4)' }, [note]), local);
+
+      expect(result).toMatchObject({ applied: true, changed: true });
+    });
   });
 });

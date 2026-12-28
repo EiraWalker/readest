@@ -32,8 +32,10 @@
  * include them.
  */
 import type { SystemSettings } from '@/types/settings';
+import type { ReplicaRow } from '@/types/replica';
 import type { EnvConfigType } from '@/services/environment';
 import { useSettingsStore } from '@/store/settingsStore';
+import { getPrivateS3Identity, isPrivateS3Mode } from './privateS3';
 import { publishReplicaUpsert } from '@/services/sync/replicaPublish';
 import {
   SETTINGS_DICTIONARY_FIELDS,
@@ -41,6 +43,7 @@ import {
   SETTINGS_KIND,
   SETTINGS_REPLICA_ID,
   SETTINGS_WHITELIST,
+  getSyncedSettingsPaths,
   readPath,
   writePath,
   type SettingsRemoteRecord,
@@ -49,6 +52,10 @@ import { cryptoSession } from '@/libs/crypto/session';
 import { ensurePassphraseUnlocked } from '@/services/sync/passphraseGate';
 import { isCredentialsSyncEnabled, isSyncCategoryEnabled } from '@/services/sync/syncCategories';
 import { useCustomDictionaryStore } from '@/store/customDictionaryStore';
+import {
+  withConnectionForgotten,
+  type ForgettableConnection,
+} from '@/services/sync/cloudSyncProvider';
 
 const ENCRYPTED_PATHS: ReadonlySet<string> = new Set(SETTINGS_ENCRYPTED_FIELDS);
 const DICTIONARY_PATHS: ReadonlySet<string> = new Set(SETTINGS_DICTIONARY_FIELDS);
@@ -115,6 +122,43 @@ export const markExplicitProviderOrderPublish = (): void => {
 };
 
 /**
+ * Publish passes still running. A Forget waits for them so its cleared
+ * values are stamped after anything a pass read before the Forget (#7799).
+ */
+const inFlightPasses = new Set<Promise<void>>();
+
+/**
+ * The field whose being empty in a remote patch means "this connection was
+ * forgotten": a connect always sets it, and a cleared value is published only
+ * by Forget.
+ */
+const FORGOTTEN_CONNECTION_MARKERS: Record<ForgettableConnection, string> = {
+  webdav: 'serverUrl',
+  s3: 'endpoint',
+};
+
+/**
+ * A device still syncing through a connection another device forgot keeps
+ * its own copy, rather than having its sync cut off by a remote change it
+ * never saw. Devices not using it drop the copy as usual.
+ */
+const keepConnectionsInUse = (
+  patch: Partial<SystemSettings>,
+  current: SystemSettings,
+): Partial<SystemSettings> => {
+  let out = patch;
+  for (const [kind, marker] of Object.entries(FORGOTTEN_CONNECTION_MARKERS)) {
+    const key = kind as ForgettableConnection;
+    const incoming = patch[key] as Record<string, unknown> | undefined;
+    if (current[key]?.enabled && incoming?.[marker] === '') {
+      out = { ...out };
+      delete out[key];
+    }
+  }
+  return out;
+};
+
+/**
  * In-memory snapshot for plaintext (non-encrypted) whitelisted paths.
  * Primed at app boot from the on-disk settings (see
  * `initSettingsSync(initialSettings)`) so the very first
@@ -123,6 +167,9 @@ export const markExplicitProviderOrderPublish = (): void => {
  * server state with the local default values.
  */
 const lastPublishedFields = new Map<string, unknown>();
+// Joining a private space first reads its settings. Otherwise connection
+// defaults could create a row before we find out whether the space is empty.
+let privateSettingsReadySpace: string | null = null;
 
 const equalShallow = (a: unknown, b: unknown): boolean => {
   if (a === b) return true;
@@ -233,7 +280,48 @@ const setStoredLastSeenCipher = (val: Record<string, string>): void => {
   }
 };
 
-export const publishSettingsIfChanged = async (settings: SystemSettings): Promise<void> => {
+export const publishSettingsIfChanged = (settings: SystemSettings): Promise<void> => {
+  const pass = runPublishPass(settings);
+  inFlightPasses.add(pass);
+  const done = () => inFlightPasses.delete(pass);
+  pass.then(done, done);
+  return pass;
+};
+
+/**
+ * Publish a Forget (#7799): the connection's whitelisted fields at their
+ * reset values. The cleared login ships as empty values even with
+ * credentials sync off or the session locked, since an empty value carries
+ * no secret; every other credential stays behind those gates. Recording the
+ * push-hashes keeps the next ordinary pass from seeing a change.
+ */
+export const publishConnectionForget = async (kind: ForgettableConnection): Promise<void> => {
+  await Promise.allSettled([...inFlightPasses]);
+  // The reset itself, not the live store: a connection saved during the wait
+  // must not ride this upload with a blanked login. It publishes below.
+  const settings = withConnectionForgotten(useSettingsStore.getState().settings, kind);
+  const paths = SETTINGS_WHITELIST.filter((path) => path.startsWith(`${kind}.`));
+  const patch: Record<string, unknown> = {};
+  for (const path of paths) writePath(patch, path, readPath(settings, path));
+  const record: SettingsRemoteRecord = {
+    name: 'singleton',
+    patch: patch as Partial<SystemSettings>,
+  };
+  const clearedLogin = paths.filter((path) => ENCRYPTED_PATHS.has(path));
+  await publishReplicaUpsert(SETTINGS_KIND, record, SETTINGS_REPLICA_ID, undefined, clearedLogin);
+  for (const path of paths) {
+    setStoredEncryptedHash(path, await sha256Hex(readPath(settings, path)));
+  }
+  void publishSettingsIfChanged(useSettingsStore.getState().settings);
+};
+
+const runPublishPass = async (settings: SystemSettings): Promise<void> => {
+  // Pre-connection edits are still unpublished: keep their original diff until
+  // the first S3 connection can actually enqueue a replica.
+  if (isPrivateS3Mode()) {
+    const space = getPrivateS3Identity(settings);
+    if (!space || privateSettingsReadySpace !== space) return;
+  }
   // Pass 1: figure out what's changed. Plaintext paths use the
   // in-memory snapshot; encrypted paths AND credential connection
   // metadata compare against the persisted SHA-256 hash so
@@ -257,7 +345,7 @@ export const publishSettingsIfChanged = async (settings: SystemSettings): Promis
   // web searches local while the rest of the bundle keeps syncing (#5465).
   const dictionarySync = isSyncCategoryEnabled('dictionary');
 
-  for (const path of SETTINGS_WHITELIST) {
+  for (const path of getSyncedSettingsPaths()) {
     const current = readPath(settings, path);
     if (current === undefined) continue;
     if (!dictionarySync && DICTIONARY_PATHS.has(path)) continue;
@@ -267,7 +355,8 @@ export const publishSettingsIfChanged = async (settings: SystemSettings): Promis
       // Skip empty / cleared credentials entirely — there's nothing
       // useful to encrypt and pushing a plaintext "" would make the
       // server-side schema mix cipher envelopes with bare empty
-      // strings for the same field. Local-clear stays local.
+      // strings for the same field. Local-clear stays local; only an
+      // explicit Forget publishes a cleared value (publishConnectionForget).
       if (!isMeaningful(current)) continue;
       const currentHash = await sha256Hex(current);
       if (currentHash === getStoredEncryptedHash(path)) continue;
@@ -350,7 +439,8 @@ export const publishSettingsIfChanged = async (settings: SystemSettings): Promis
     name: 'singleton',
     patch: patch as Partial<SystemSettings>,
   };
-  void publishReplicaUpsert(SETTINGS_KIND, record, SETTINGS_REPLICA_ID);
+  // Awaited so a pass ends only once its fields are stamped (see inFlightPasses).
+  await publishReplicaUpsert(SETTINGS_KIND, record, SETTINGS_REPLICA_ID);
 
   // Connection metadata is plaintext — its publish always ships, so record
   // its push-hash unconditionally.
@@ -367,6 +457,28 @@ export const publishSettingsIfChanged = async (settings: SystemSettings): Promis
       setStoredEncryptedHash(path, hash);
     }
   }
+};
+
+/**
+ * Called after the first settings pull has been applied. Existing remote rows
+ * keep precedence; an empty space receives this device's saved preferences,
+ * including preferences loaded from disk after a pre-connection restart.
+ */
+export const completePrivateSettingsPull = async (rows: readonly ReplicaRow[]): Promise<void> => {
+  if (!isPrivateS3Mode() || !isSyncCategoryEnabled('settings')) return;
+  const settings = useSettingsStore.getState().settings;
+  const space = getPrivateS3Identity(settings);
+  if (!space || privateSettingsReadySpace === space) return;
+  privateSettingsReadySpace = space;
+  if (rows.length > 0) return;
+
+  const paths = getSyncedSettingsPaths();
+  for (const path of paths) lastPublishedFields.delete(path);
+  clearStoredEncryptedHashes(paths);
+  // The explicit-publish gate prevents automatic provider-order changes from
+  // overwriting peers. No peer row exists here, so seed the saved order too.
+  for (const path of PATHS_REQUIRING_EXPLICIT_PUBLISH) explicitPublishPending.add(path);
+  await publishSettingsIfChanged(settings);
 };
 
 /**
@@ -394,15 +506,20 @@ export const applyRemoteSettings = (
   // paths from an incoming patch when the user turned Dictionaries off.
   // The local plaintext copy survives untouched, and the paths are also
   // left out of the snapshot loop below so nothing echoes back (#5465).
-  const patch = isSyncCategoryEnabled('dictionary')
-    ? record.patch
-    : stripDictionaryPaths(record.patch);
+  const categoryPatch =
+    isPrivateS3Mode() || !isSyncCategoryEnabled('dictionary')
+      ? filterRemoteSettingsPatch(record.patch)
+      : record.patch;
 
-  if (!settings || Object.keys(patch).length === 0) return;
+  if (!settings) return;
+  // Applied before the snapshot loop below, so a kept connection's stored
+  // push-hash still matches its value and is not uploaded again.
+  const patch = keepConnectionsInUse(categoryPatch, settings);
+  if (Object.keys(patch).length === 0) return;
 
   // Mark the incoming values as "already published" so the
   // post-save publish hook sees no diff and stays quiet.
-  for (const path of SETTINGS_WHITELIST) {
+  for (const path of getSyncedSettingsPaths()) {
     const v = readPath(patch, path);
     if (v === undefined) continue;
     if (ENCRYPTED_PATHS.has(path) || CONNECTION_PATHS.has(path)) {
@@ -428,17 +545,15 @@ export const applyRemoteSettings = (
 };
 
 /**
- * Rebuild a remote patch without the dictionary-category paths. The
- * patch only ever carries whitelisted paths (the adapter builds it from
- * SETTINGS_WHITELIST), so walking the whitelist reproduces it exactly
- * minus the skipped entries — and drops now-empty parent groups so the
- * `Object.keys(patch).length === 0` early return still fires for a
- * dictionary-only row.
+ * Rebuild from the active whitelist, including for legacy or direct callers.
+ * This also drops local S3 connection fields and dictionary preferences when
+ * disabled, leaving no empty groups that would cause a redundant save.
  */
-const stripDictionaryPaths = (patch: Partial<SystemSettings>): Partial<SystemSettings> => {
+const filterRemoteSettingsPatch = (patch: Partial<SystemSettings>): Partial<SystemSettings> => {
   const out: Record<string, unknown> = {};
-  for (const path of SETTINGS_WHITELIST) {
-    if (DICTIONARY_PATHS.has(path)) continue;
+  const dictionaryEnabled = isSyncCategoryEnabled('dictionary');
+  for (const path of getSyncedSettingsPaths()) {
+    if (!dictionaryEnabled && DICTIONARY_PATHS.has(path)) continue;
     const v = readPath(patch, path);
     if (v === undefined) continue;
     writePath(out, path, v);
@@ -464,6 +579,9 @@ const mergeSettings = (current: SystemSettings, patch: Partial<SystemSettings>):
   if (patch.bookorbit) {
     out.bookorbit = { ...current.bookorbit, ...patch.bookorbit };
   }
+  if (patch.grimmory) {
+    out.grimmory = { ...current.grimmory, ...patch.grimmory };
+  }
   if (patch.readwise) {
     out.readwise = { ...current.readwise, ...patch.readwise };
   }
@@ -481,7 +599,7 @@ const mergeSettings = (current: SystemSettings, patch: Partial<SystemSettings>):
     out.webdav = { ...current.webdav, ...patch.webdav };
   }
   if (patch.s3) {
-    // Only endpoint / region / bucket / accessKeyId / secretAccessKey are
+    // Only endpoint / region / bucket are
     // whitelisted, so the remote patch never carries the per-device fields
     // (enabled, deviceId, lastSyncedAt, providerSelectedAt, sub-toggles).
     // Spread-with-current preserves them when the remote updates the synced
@@ -526,7 +644,7 @@ let unsubscribe: (() => void) | null = null;
 export const initSettingsSync = (initialSettings?: SystemSettings): void => {
   if (unsubscribe) return;
   if (initialSettings) {
-    for (const path of SETTINGS_WHITELIST) {
+    for (const path of getSyncedSettingsPaths()) {
       const v = readPath(initialSettings, path);
       if (v === undefined) continue;
       // Encrypted paths and credential connection metadata both use the
@@ -546,10 +664,17 @@ export const initSettingsSync = (initialSettings?: SystemSettings): void => {
   });
 };
 
-/** Test seam — drop the snapshot + subscription between specs. */
-export const __resetSettingsSyncForTests = (): void => {
+/**
+ * Test seam — drop the snapshot + subscription between specs. Passes still
+ * running finish first: one left running would read the hashes cleared here
+ * and publish into the next spec (#7845).
+ */
+export const __resetSettingsSyncForTests = async (): Promise<void> => {
+  await Promise.allSettled([...inFlightPasses]);
   lastPublishedFields.clear();
+  privateSettingsReadySpace = null;
   explicitPublishPending.clear();
+  inFlightPasses.clear();
   if (unsubscribe) {
     unsubscribe();
     unsubscribe = null;

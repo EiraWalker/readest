@@ -2,8 +2,9 @@ import {
   applyRemoteBookshelfRows,
   replayBookshelfOperations,
 } from '@/services/bookshelves/persistence';
+import { bookshelfReplicaSchema } from '@/services/bookshelves/replica';
 import { useEffect } from 'react';
-import { useAuth } from '@/context/AuthContext';
+import { useSyncIdentity } from '@/hooks/useSyncIdentity';
 import { useEnv } from '@/context/EnvContext';
 import { useCustomDictionaryStore, findDictionaryByContentId } from '@/store/customDictionaryStore';
 import {
@@ -42,6 +43,7 @@ import {
   clearStoredEncryptedHashes,
   getStoredLastSeenCipher,
   publishSettingsIfChanged,
+  completePrivateSettingsPull,
 } from '@/services/sync/replicaSettingsSync';
 import { useSettingsStore } from '@/store/settingsStore';
 import { queueReplicaBinaryUpload } from '@/services/sync/replicaBinaryUpload';
@@ -51,7 +53,12 @@ import {
   type ReplicaLocalRecord,
 } from '@/services/sync/replicaPullAndApply';
 import type { ReplicaAdapter } from '@/services/sync/replicaRegistry';
-import { getAccessToken } from '@/utils/access';
+import { getAccessToken, getUserID } from '@/utils/access';
+import { acknowledgeReplicaPull, canApplyReplicaPull } from '@/libs/replicaSyncClient';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
+import { getPrivateS3Runtime } from '@/services/sync/privateS3Runtime';
+import { parseFontIndex } from '@/services/sync/file/fonts';
+import { buildFontsIndexPath } from '@/services/sync/file/layout';
 import { isSyncCategoryEnabled } from '@/services/sync/syncCategories';
 import { uniqueId } from '@/utils/misc';
 import type { EnvConfigType } from '@/services/environment';
@@ -173,6 +180,15 @@ interface ReplicaPullConfig<T extends ReplicaLocalRecord> {
  *   skipped because the orchestrator pre-filtered by
  *   `isSyncCategoryEnabled` before issuing the batched request.
  */
+// Old private buckets may only have font replica rows. Read these as a
+// fallback until the official font index records that content (including a
+// deletion). All font publishing uses the official file-sync engine.
+const canPullReplica = (kind: ReplicaKind): boolean => {
+  if (kind !== 'font' || !isPrivateS3Mode()) return isSyncCategoryEnabled(kind);
+  const { s3, syncCategories } = useSettingsStore.getState().settings;
+  return !!s3?.enabled && (s3.syncFonts ?? syncCategories?.font ?? true);
+};
+
 const buildReplicaPullDeps = <T extends ReplicaLocalRecord>(
   manager: ReplicaSyncManager,
   service: AppService,
@@ -186,7 +202,14 @@ const buildReplicaPullDeps = <T extends ReplicaLocalRecord>(
   // locally, ignoring any previously-advanced cursor. The incremental
   // path passes pullOverride so a single batched `manager.pullMany`
   // result is fanned out to per-kind apply without re-hitting the wire.
-  pull: pullOverride ?? (() => manager.pull(config.kind, pullOpts)),
+  pull: async () => {
+    const rows = await (pullOverride?.() ?? manager.pull(config.kind, pullOpts));
+    if (config.kind !== 'font' || !isPrivateS3Mode() || rows.length === 0) return rows;
+    const { provider } = await getPrivateS3Runtime();
+    const index = parseFontIndex(await provider.readText(buildFontsIndexPath(provider.rootPath)));
+    const officialIds = new Set(index.map((font) => font.contentId));
+    return rows.filter((row) => !officialIds.has(row.replica_id));
+  },
   findByContentId: config.findByContentId,
   hydrateLocalStore: config.hydrateLocalStore
     ? () => config.hydrateLocalStore!(envConfig)
@@ -195,6 +218,8 @@ const buildReplicaPullDeps = <T extends ReplicaLocalRecord>(
   softDeleteByContentId: config.softDeleteByContentId,
   silentDecrypt: config.silentDecrypt,
   onSaltNotFound: config.onSaltNotFound,
+  onRowApplied: isPrivateS3Mode() ? acknowledgeReplicaPull : undefined,
+  canApplyRow: isPrivateS3Mode() ? canApplyReplicaPull : undefined,
   // The bundle / binary callbacks below are only reached when the
   // adapter declares a `binary` capability — replicaPullAndApply
   // short-circuits metadata-only kinds before invoking them. The
@@ -228,8 +253,8 @@ const buildReplicaPullDeps = <T extends ReplicaLocalRecord>(
   isAuthenticated: pullOverride
     ? undefined
     : async () => {
-        if (!isSyncCategoryEnabled(config.kind)) return false;
-        return !!(await getAccessToken());
+        if (!canPullReplica(config.kind)) return false;
+        return !!(isPrivateS3Mode() ? await getUserID() : await getAccessToken());
       },
 });
 
@@ -245,8 +270,9 @@ const dictionaryPullConfig: ReplicaPullConfig<ImportedDictionary> = {
   // would write back only the just-applied rows and clobber every
   // persisted dict that hadn't been hydrated by an Annotator/Settings
   // mount. Library-page refreshes were the visible victim.
-  hydrateLocalStore: (envConfig) =>
-    useCustomDictionaryStore.getState().loadCustomDictionaries(envConfig),
+  hydrateLocalStore: async (envConfig) => {
+    await useCustomDictionaryStore.getState().loadCustomDictionaries(envConfig);
+  },
   applyRemote: (dict) => useCustomDictionaryStore.getState().applyRemoteDictionary(dict),
   softDeleteByContentId: (id) => useCustomDictionaryStore.getState().softDeleteByContentId(id),
 };
@@ -391,10 +417,19 @@ const runPullForKind = async (
       await replayBookshelfOperations(envConfig);
       // Batched rows already passed the category/auth gates and advanced the
       // cursor, so apply them even if those gates change after the fetch.
-      if (!pullOverride && (!isSyncCategoryEnabled('bookshelf') || !(await getAccessToken())))
+      if (
+        !pullOverride &&
+        (!isSyncCategoryEnabled('bookshelf') ||
+          !(isPrivateS3Mode() ? await getUserID() : await getAccessToken()))
+      )
         return;
       const rows = await (pullOverride ? pullOverride() : ctx.manager.pull('bookshelf', pullOpts));
       await applyRemoteBookshelfRows(envConfig, rows);
+      if (isPrivateS3Mode()) {
+        for (const row of rows) {
+          if (bookshelfReplicaSchema.safeParse(row).success) await acknowledgeReplicaPull(row);
+        }
+      }
       return;
     }
     case 'dictionary':
@@ -493,18 +528,25 @@ const runPullForKind = async (
         ),
       );
       return;
-    case 'settings':
-      await replicaPullAndApply(
-        buildReplicaPullDeps(
-          ctx.manager,
-          service,
-          envConfig,
-          settingsPullConfig(envConfig),
-          pullOpts,
-          pullOverride,
-        ),
+    case 'settings': {
+      const deps = buildReplicaPullDeps(
+        ctx.manager,
+        service,
+        envConfig,
+        settingsPullConfig(envConfig),
+        pullOpts,
+        pullOverride,
       );
+      const pull = deps.pull;
+      let pulledRows: ReplicaRow[] | null = null;
+      deps.pull = async () => {
+        pulledRows = await pull();
+        return pulledRows;
+      };
+      await replicaPullAndApply(deps);
+      if (pulledRows) await completePrivateSettingsPull(pulledRows);
       return;
+    }
   }
 };
 
@@ -523,6 +565,12 @@ const triggerIncrementalPullAll = (): void => {
   if (!ctx) return;
   const { service, envConfig } = autoSyncContext;
 
+  // Private publishing waits for this first read. Keep the existing
+  // foreground/online/periodic retry entry points usable when it failed.
+  if (isPrivateS3Mode() && !pulledKinds.has('settings') && isSyncCategoryEnabled('settings')) {
+    void ensureSettingsBootPulled(service, envConfig);
+  }
+
   const kindsToPull: ReplicaKind[] = [];
   for (const kind of registeredKinds) {
     // Skip until the kind's boot pull has at least been initiated. Boot
@@ -530,7 +578,7 @@ const triggerIncrementalPullAll = (): void => {
     // cursor that pull advanced.
     if (!pulledKinds.has(kind)) continue;
     if (pullInFlight.has(kind)) continue;
-    if (!isSyncCategoryEnabled(kind)) continue;
+    if (!canPullReplica(kind)) continue;
     kindsToPull.push(kind);
   }
   if (kindsToPull.length === 0) return;
@@ -615,6 +663,7 @@ const ensureSettingsBootPulled = (service: AppService, envConfig: EnvConfigType)
     .catch((err) => {
       console.warn('replica settings pull failed', err);
       pulledKinds.delete('settings');
+      settingsBootPullPromise = null;
     })
     .finally(() => {
       pullInFlight.delete('settings');
@@ -670,7 +719,7 @@ export const useReplicaPull = ({
   delayMs = REPLICA_PULL_DEFAULT_DELAY_MS,
 }: UseReplicaPullOpts): void => {
   const { envConfig, appService } = useEnv();
-  const { user } = useAuth();
+  const user = useSyncIdentity();
   // Stable cache key so the effect doesn't re-run when the caller
   // passes a freshly-allocated array literal each render.
   const kindsKey = kinds.join(',');
@@ -715,9 +764,7 @@ export const useReplicaPull = ({
           // re-fires `triggerIncrementalPullAll` from a focus event,
           // which will fetch the missed rows. This keeps boot bandwidth
           // proportional to what the user actually sync's.
-          const eligible = otherPending.filter(
-            (k) => !pulledKinds.has(k) && isSyncCategoryEnabled(k),
-          );
+          const eligible = otherPending.filter((k) => !pulledKinds.has(k) && canPullReplica(k));
           if (eligible.length === 0) return;
           // Claim both slots up front so a concurrently-scheduled mount
           // (e.g., library + reader mounting back-to-back) doesn't

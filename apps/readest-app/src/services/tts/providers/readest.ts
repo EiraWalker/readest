@@ -1,5 +1,6 @@
 import type { TTSWordBoundary } from '@/libs/edgeTTS';
 import { getReadestVoiceAPIBaseUrl } from '@/services/environment';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 import { getAccessToken, getSubscriptionPlan, isVoiceTierInPlan } from '@/utils/access';
 import { fetchWithAuth } from '@/utils/fetch';
 import { readNDJSON } from '@/utils/ndjson';
@@ -27,9 +28,9 @@ import {
 //   current paragraph is waiting on fill a window before background preloads
 //   of later paragraphs, never mixing languages. A window frees the lane as
 //   soon as its last sentence arrives.
-// - download: chapter downloads, in windows of up to 2000 characters (about
-//   two minutes of audio, so progress moves often and work spreads across
-//   workers), submitted as durable jobs that any worker may run
+// - download: chapter downloads, in windows of up to 16 sentences or 512
+//   characters (about 30 s of audio, so progress moves often and work spreads
+//   across workers), submitted as durable jobs that any worker may run
 //   (/api/tts/readest/jobs), up to two at a time, and collected when done.
 //   A server without jobs (off Workers) gets streamed windows instead, one
 //   at a time, like listening.
@@ -43,9 +44,9 @@ const LISTEN_WINDOW_SEC = 20;
 // A window of background preloads only: nobody waits on it, so it may carry
 // more audio, amortizing the per-request overhead and batching on the GPU.
 const LISTEN_BACKGROUND_WINDOW_SEC = 60;
-// The most sentences a download window may hold (the route's limit).
-const DOWNLOAD_WINDOW_SENTENCES = 64;
-const DOWNLOAD_WINDOW_CHARS = 2000;
+// The route allows more; these keep windows short. A longer sentence goes alone.
+const DOWNLOAD_WINDOW_SENTENCES = 16;
+const DOWNLOAD_WINDOW_CHARS = 512;
 // Download jobs in flight per app: enough to keep two workers busy (the
 // GPU endpoint runs at most two) without one download taking every worker.
 const DOWNLOAD_JOBS = 2;
@@ -114,6 +115,39 @@ const newLane = (name: TTSLane): Lane => ({
   retryTimer: null,
 });
 
+let previewClientId: string | null = null;
+
+// A voice preview: one sample in any offered voice, open to every signed-in
+// reader (the stream route's 'preview' lane). Resolves with its audio, or
+// throws the route's error code (DAILY_QUOTA_EXCEEDED, BUSY, ...).
+export const fetchReadestVoicePreview = async (
+  req: { text: string; voice: string; lang: string },
+  signal: AbortSignal,
+): Promise<ArrayBuffer> => {
+  if (isPrivateS3Mode()) throw new Error('Official voice service is unavailable');
+  previewClientId ??= crypto.randomUUID();
+  const res = await fetchWithAuth(`${getReadestVoiceAPIBaseUrl()}/tts/readest/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client: previewClientId,
+      lane: 'preview',
+      lang: req.lang,
+      segments: [{ id: 'preview', text: req.text, voice: req.voice }],
+    }),
+    signal,
+  });
+  if (!res.body) throw new Error('UPSTREAM_FAILED');
+  for await (const raw of readNDJSON(res.body, signal)) {
+    const line = raw as WindowLine;
+    if (typeof line.audio === 'string') return decodeBase64(line.audio);
+    if (line.done || line.error) {
+      throw new Error(typeof line.error === 'string' ? line.error : 'UPSTREAM_FAILED');
+    }
+  }
+  throw new Error(signal.aborted ? 'CANCELLED' : 'UPSTREAM_FAILED');
+};
+
 const SAVED_CATALOG_KEY = 'readest-voice-catalog';
 
 const readSavedCatalog = (): TTSVoice[] | null => {
@@ -168,6 +202,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
 
   // BufferedTTSClient calls getAllVoices before init: both share one request.
   getAllVoices(): Promise<TTSVoice[]> {
+    if (isPrivateS3Mode()) return Promise.resolve([]);
     this.#voices ??= this.#fetchVoices();
     return this.#voices;
   }
@@ -175,6 +210,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
   // Available to every reader, on any plan: a voice the plan lacks is listed
   // disabled and gated only when it is picked or played.
   async init(): Promise<boolean> {
+    if (isPrivateS3Mode()) return false;
     // A new session (or day) may have fresh quota.
     this.#quotaExhaustedAt = 0;
     this.#voices = null; // the next listing asks again (plan or catalog may change)
@@ -189,6 +225,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
 
   // Boots a worker when the voice picker opens; once per provider.
   warmup(): void {
+    if (isPrivateS3Mode()) return;
     if (this.#warmupFired) return;
     this.#warmupFired = true;
     fetchWithAuth(`${getReadestVoiceAPIBaseUrl()}/tts/readest`, {
@@ -203,6 +240,9 @@ export class ReadestVoiceProvider implements SpeechProvider {
     signal: AbortSignal,
     options?: PrefetchOptions,
   ): Promise<SpeechSynthesisResult> {
+    if (isPrivateS3Mode()) {
+      return Promise.reject(new SpeechSynthesisFatalError('Official voice service is unavailable'));
+    }
     if (this.#quotaExhausted()) {
       this.#noticeQuota();
       return Promise.reject(new SpeechSynthesisFatalError(DAILY_QUOTA_EXCEEDED));
@@ -244,6 +284,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
     signal: AbortSignal,
     options?: PrefetchOptions,
   ): void {
+    if (isPrivateS3Mode()) return;
     if (this.#quotaExhausted() || signal.aborted) return;
     const background = lane === 'listen' && !!options?.background;
     const onDelivered = options?.onDelivered;

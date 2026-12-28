@@ -1,7 +1,9 @@
 import clsx from 'clsx';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 import React, { useState } from 'react';
 import {
   MdOutlineCloudDownload,
+  MdOutlineCloudDone,
   MdOutlineCloudUpload,
   MdOutlineDelete,
   MdOutlineDownloadForOffline,
@@ -17,6 +19,7 @@ import { openExternalUrl } from '@/utils/open';
 import { sanitizeHtml } from '@/utils/sanitize';
 import { getBookGoodreadsQuery, getGoodreadsSearchUrl } from '@/utils/goodreads';
 import { useTranslation } from '@/hooks/useTranslation';
+import { useBookFileSynced } from '@/hooks/useBookFileSynced';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useDefaultBookshelfCovers } from '@/hooks/useDefaultBookshelfCovers';
 import { useEnv } from '@/context/EnvContext';
@@ -33,9 +36,11 @@ import {
   getSeriesIndex,
 } from '@/utils/book';
 import { isFeedBook } from '@/services/rss/feedBookUrl';
+import { isAudiobook } from '@/utils/audiobook';
 import { saveSysSettings } from '@/helpers/settings';
 import BookCover from '@/components/BookCover';
 import BookCoverViewer, { useBookCoverViewer } from '@/components/BookCoverViewer';
+import BookStatsSection from '@/components/stats/BookStatsSection';
 import Dropdown from '../Dropdown';
 import MenuItem from '../MenuItem';
 
@@ -45,6 +50,7 @@ interface BookDetailViewProps {
   fileSize: number | null;
   shareEnabled?: boolean;
   onEdit?: () => void;
+  onRefreshMetadata?: () => void;
   onDelete?: () => void;
   onDeleteCloudBackup?: () => void;
   onDeleteLocalCopy?: () => void;
@@ -65,6 +71,7 @@ const BookDetailView: React.FC<BookDetailViewProps> = ({
   fileSize,
   shareEnabled,
   onEdit,
+  onRefreshMetadata,
   onDelete,
   onDeleteCloudBackup,
   onDeleteLocalCopy,
@@ -77,6 +84,7 @@ const BookDetailView: React.FC<BookDetailViewProps> = ({
   onMetadataValueClick,
 }) => {
   const _ = useTranslation();
+  const fileSynced = useBookFileSynced(book);
   const { envConfig } = useEnv();
   const { settings } = useSettingsStore();
   const { skeuomorphicCovers } = useDefaultBookshelfCovers();
@@ -160,9 +168,18 @@ const BookDetailView: React.FC<BookDetailViewProps> = ({
               </button>
             )}
             {/* A feed book is fileless — there is nothing to push (#5307). */}
-            {book.downloadedAt && !isFeedBook(book) && onUpload && (
-              <button onClick={onUpload} title={_('Upload to Cloud')}>
-                <MdOutlineCloudUpload className='fill-base-content' />
+            {hasLocalFile && !isFeedBook(book) && !isAudiobook(book) && onUpload && (
+              <button
+                onClick={onUpload}
+                aria-label={fileSynced ? _('Synced') : _('Upload to Cloud')}
+                title={fileSynced ? _('Synced') : _('Upload to Cloud')}
+                disabled={fileSynced}
+              >
+                {fileSynced ? (
+                  <MdOutlineCloudDone className='fill-base-content' />
+                ) : (
+                  <MdOutlineCloudUpload className='fill-base-content' />
+                )}
               </button>
             )}
             {onDownloadOffline && !book.absDownloadedAt && (
@@ -239,7 +256,16 @@ const BookDetailView: React.FC<BookDetailViewProps> = ({
                     openExternalUrl(getGoodreadsSearchUrl(getBookGoodreadsQuery(book)))
                   }
                 />
-                {onShare && (
+                {onRefreshMetadata && (
+                  <MenuItem
+                    noIcon
+                    transient
+                    label={_('Refresh Metadata')}
+                    disabled={!hasLocalFile}
+                    onClick={onRefreshMetadata}
+                  />
+                )}
+                {onShare && !isPrivateS3Mode() && (
                   <MenuItem
                     noIcon
                     transient
@@ -451,6 +477,7 @@ const BookDetailView: React.FC<BookDetailViewProps> = ({
             </div>
           )}
         </div>
+        <BookStatsSection book={book} />
         <div className='metadata-description'>
           <button
             className={clsx(

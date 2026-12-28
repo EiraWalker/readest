@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, test } from 'vitest';
 import {
   buildRemotePayload,
@@ -84,6 +85,15 @@ describe('wire envelope (frozen)', () => {
     expect(p.referencePageCount).toBeUndefined();
   });
 
+  test('buildRemotePayload carries the synced read-aloud packs outside config', () => {
+    const withPacks = { ...config, ttsPacks: { webdav: ['3-a.mp3'] } } as BookConfig;
+    const p = buildRemotePayload(book, withPacks, 'dev-1');
+    expect(p.ttsPacks).toEqual({ webdav: ['3-a.mp3'] });
+    // Outside config: the scalar spread in mergeBookConfig must never replace it.
+    expect('ttsPacks' in p.config).toBe(false);
+    expect(parseRemotePayload(JSON.stringify(p))?.ttsPacks).toEqual({ webdav: ['3-a.mp3'] });
+  });
+
   test('parseRemotePayload rejects null / non-JSON / wrong schema', () => {
     expect(parseRemotePayload(null)).toBeNull();
     expect(parseRemotePayload('not json')).toBeNull();
@@ -115,9 +125,15 @@ describe('wire envelope (frozen)', () => {
     expect(legacy?.uploadedHashes).toBeUndefined();
   });
 
-  // An offline Audiobookshelf download lives on this device only (#6256).
-  test('stripDeviceLocalFields drops the offline-download stamp', () => {
-    const stripped = stripDeviceLocalFields({ ...book, format: 'ABS', absDownloadedAt: 7 });
+  // Download and file-content confirmations belong only to this device.
+  test('stripDeviceLocalFields drops offline-download and local file-sync stamps', () => {
+    const stripped = stripDeviceLocalFields({
+      ...book,
+      format: 'ABS',
+      absDownloadedAt: 7,
+      localFileSync: { scope: 'local-space', remotePath: '/Book.epub', md5: 'local-md5' },
+    });
     expect(stripped).not.toHaveProperty('absDownloadedAt');
+    expect(stripped).not.toHaveProperty('localFileSync');
   });
 });

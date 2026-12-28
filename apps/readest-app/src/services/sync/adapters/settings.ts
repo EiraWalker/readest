@@ -2,6 +2,7 @@ import type { SystemSettings } from '@/types/settings';
 import type { ReplicaAdapter } from '@/services/sync/replicaRegistry';
 import type { FieldsObject, ReplicaRow } from '@/types/replica';
 import { serializeCustomHeaders, deserializeCustomHeaders } from '@/utils/customHeaders';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 import { unwrap } from './helpers';
 
 export const SETTINGS_KIND = 'settings';
@@ -54,7 +55,15 @@ export const SETTINGS_WHITELIST = [
   'dictionarySettings.webSearches',
   'dictionarySettings.fontScale',
   'dictionarySettings.autoPlayPronunciation',
+  'dictionarySettings.saveLookupsToVocabulary',
   'dictionarySettings.contextTranslatorId',
+  'dictionarySettings.contextPromptId',
+  'dictionarySettings.contextSystemPrompt',
+  'dictionarySettings.contextMaxOutputTokens',
+  'dictionarySettings.xrayAutoUpdate',
+  // Anki card profiles (#7849): deck and note type names, the same on every
+  // device that shares an AnkiWeb collection.
+  'ankiProfiles',
   // External integrations. Server URL + identifiers sync as plaintext;
   // the credential fields are listed in `encryptedFields` below so the
   // publish/pull middleware wraps them in cipher envelopes.
@@ -63,11 +72,19 @@ export const SETTINGS_WHITELIST = [
   'kosync.userkey',
   'kosync.password',
   'kosync.customHeaders',
+  'kosync.allowSelfSignedCert',
   'bookorbit.serverUrl',
   'bookorbit.username',
   'bookorbit.userkey',
   'bookorbit.password',
+  'bookorbit.apiKey',
   'bookorbit.customHeaders',
+  'bookorbit.allowSelfSignedCert',
+  'grimmory.serverUrl',
+  'grimmory.username',
+  'grimmory.password',
+  'grimmory.customHeaders',
+  'grimmory.allowSelfSignedCert',
   'readwise.baseUrl',
   'readwise.accessToken',
   'hardcover.accessToken',
@@ -123,7 +140,12 @@ export const SETTINGS_DICTIONARY_FIELDS = [
   'dictionarySettings.webSearches',
   'dictionarySettings.fontScale',
   'dictionarySettings.autoPlayPronunciation',
+  'dictionarySettings.saveLookupsToVocabulary',
   'dictionarySettings.contextTranslatorId',
+  'dictionarySettings.contextPromptId',
+  'dictionarySettings.contextSystemPrompt',
+  'dictionarySettings.contextMaxOutputTokens',
+  'dictionarySettings.xrayAutoUpdate',
 ] as const;
 
 /**
@@ -147,7 +169,11 @@ export const SETTINGS_ENCRYPTED_FIELDS = [
   'bookorbit.username',
   'bookorbit.userkey',
   'bookorbit.password',
+  'bookorbit.apiKey',
   'bookorbit.customHeaders',
+  'grimmory.username',
+  'grimmory.password',
+  'grimmory.customHeaders',
   'readwise.accessToken',
   'hardcover.accessToken',
   'notion.accessToken',
@@ -159,6 +185,12 @@ export const SETTINGS_ENCRYPTED_FIELDS = [
 
 export type SettingsWhitelistKey = (typeof SETTINGS_WHITELIST)[number];
 
+/** The private library's connection is bound locally, never changed by a peer. */
+export const getSyncedSettingsPaths = (): readonly SettingsWhitelistKey[] =>
+  isPrivateS3Mode()
+    ? SETTINGS_WHITELIST.filter((path) => !path.startsWith('s3.'))
+    : SETTINGS_WHITELIST;
+
 /**
  * `encryptPackedFields` / `decryptRowFields` only handle string-valued
  * fields (`String(value)` on encrypt, a decrypted string back on
@@ -167,7 +199,11 @@ export type SettingsWhitelistKey = (typeof SETTINGS_WHITELIST)[number];
  * to/from a JSON string at this boundary so the crypto middleware only
  * ever sees a string.
  */
-const OBJECT_VALUED_ENCRYPTED_PATHS = ['kosync.customHeaders', 'bookorbit.customHeaders'] as const;
+const OBJECT_VALUED_ENCRYPTED_PATHS = [
+  'kosync.customHeaders',
+  'bookorbit.customHeaders',
+  'grimmory.customHeaders',
+] as const;
 
 // In practice every path comes from the compile-time SETTINGS_WHITELIST so
 // these never appear, but readPath/writePath are exported helpers and the
@@ -239,7 +275,7 @@ const deserializeObjectValuedPaths = (patch: Record<string, unknown>): void => {
 
 const unwrapSettingsFields = (fields: FieldsObject): Record<string, unknown> => {
   const out: Record<string, unknown> = {};
-  for (const path of SETTINGS_WHITELIST) {
+  for (const path of getSyncedSettingsPaths()) {
     const v = unwrap(fields[path]);
     if (v !== undefined) out[path] = v;
   }
@@ -253,7 +289,7 @@ export const settingsAdapter: ReplicaAdapter<SettingsRemoteRecord> = {
 
   pack(record: SettingsRemoteRecord): Record<string, unknown> {
     const fields: Record<string, unknown> = {};
-    for (const path of SETTINGS_WHITELIST) {
+    for (const path of getSyncedSettingsPaths()) {
       const value = readPath(record.patch, path);
       if (value !== undefined) fields[path] = value;
     }
@@ -271,7 +307,7 @@ export const settingsAdapter: ReplicaAdapter<SettingsRemoteRecord> = {
 
   unpack(fields: Record<string, unknown>): SettingsRemoteRecord {
     const patch: Record<string, unknown> = {};
-    for (const path of SETTINGS_WHITELIST) {
+    for (const path of getSyncedSettingsPaths()) {
       const v = fields[path];
       if (v !== undefined) writePath(patch, path, v);
     }

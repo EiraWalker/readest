@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BookConfig, BookProgress } from '@/types/book';
 import type { TtsStatsSession } from '@/services/statistics/ttsStatsRecorder';
@@ -7,14 +8,14 @@ const mocks = vi.hoisted(() => ({
   config: null as BookConfig | null,
   book: null as { hash: string; title: string; author: string } | null,
   db: {
-    upsertBook: vi.fn(),
-    insertPageEvent: vi.fn(),
-    recomputeBookTotals: vi.fn(),
+    recordEvents: vi.fn(),
   },
   open: vi.fn(),
   pushStats: vi.fn(),
   syncEnabled: false,
   accessToken: null as string | null,
+  privateStatsClient: {},
+  getPrivateStatsClient: vi.fn(),
 }));
 
 vi.mock('@/services/environment', () => ({
@@ -28,6 +29,9 @@ vi.mock('@/services/sync/syncCategories', () => ({
   isSyncCategoryEnabled: () => mocks.syncEnabled,
 }));
 vi.mock('@/libs/sync', () => ({ SyncClient: class {} }));
+vi.mock('@/services/sync/privateS3Runtime', () => ({
+  getPrivateS3StatsClient: mocks.getPrivateStatsClient,
+}));
 vi.mock('@/utils/access', () => ({ getAccessToken: async () => mocks.accessToken }));
 vi.mock('@/store/readerProgressStore', () => ({ getBookProgress: () => mocks.progress }));
 vi.mock('@/store/bookDataStore', () => ({
@@ -48,7 +52,7 @@ import {
 type RecordedEvent = { page: number; startTime: number; duration: number; totalPages: number };
 
 const insertedEvents = (): RecordedEvent[] =>
-  mocks.db.insertPageEvent.mock.calls.map((call) => (call as unknown[])[1] as RecordedEvent);
+  mocks.db.recordEvents.mock.calls.flatMap((call) => (call as unknown[])[1] as RecordedEvent[]);
 
 const totalDuration = () => insertedEvents().reduce((sum, e) => sum + e.duration, 0);
 
@@ -122,15 +126,14 @@ describe('TtsStatsRecorder', () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
     mocks.open.mockResolvedValue(mocks.db);
-    mocks.db.upsertBook.mockResolvedValue(1);
-    mocks.db.insertPageEvent.mockResolvedValue(undefined);
-    mocks.db.recomputeBookTotals.mockResolvedValue(undefined);
+    mocks.db.recordEvents.mockResolvedValue(undefined);
     mocks.pushStats.mockResolvedValue(undefined);
     mocks.book = { hash: 'md5-1', title: 'Book', author: 'Author' };
     mocks.config = { progress: [1, 200], updatedAt: 0 } as BookConfig;
     mocks.progress = null;
     mocks.syncEnabled = false;
     mocks.accessToken = null;
+    mocks.getPrivateStatsClient.mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -240,7 +243,7 @@ describe('TtsStatsRecorder', () => {
     await vi.advanceTimersByTimeAsync(90_000);
     await recorder.stop();
 
-    expect(mocks.db.insertPageEvent).not.toHaveBeenCalled();
+    expect(mocks.db.recordEvents).not.toHaveBeenCalled();
     warn.mockRestore();
   });
 
@@ -253,7 +256,7 @@ describe('TtsStatsRecorder', () => {
     await vi.advanceTimersByTimeAsync(90_000);
     await recorder.stop();
 
-    expect(mocks.db.insertPageEvent).not.toHaveBeenCalled();
+    expect(mocks.db.recordEvents).not.toHaveBeenCalled();
   });
 
   it('keeps a failing CFI resolve from tearing down the session', async () => {
@@ -269,7 +272,7 @@ describe('TtsStatsRecorder', () => {
     await vi.advanceTimersByTimeAsync(90_000);
     await expect(recorder.stop()).resolves.toBeUndefined();
 
-    expect(mocks.db.insertPageEvent).not.toHaveBeenCalled();
+    expect(mocks.db.recordEvents).not.toHaveBeenCalled();
     warn.mockRestore();
   });
 
@@ -297,5 +300,35 @@ describe('TtsStatsRecorder', () => {
     await recorder.stop();
 
     expect(mocks.pushStats).not.toHaveBeenCalled();
+  });
+
+  it('pushes listening statistics to S3 without an official session token', async () => {
+    setViewPage(9, 200);
+    mocks.syncEnabled = true;
+    mocks.getPrivateStatsClient.mockResolvedValue(mocks.privateStatsClient);
+    const recorder = new TtsStatsRecorder(makeSession({ isViewAttached: true }));
+
+    recorder.onPlaybackState('playing');
+    await vi.advanceTimersByTimeAsync(60_000);
+    await recorder.stop();
+
+    expect(mocks.pushStats).toHaveBeenCalledWith(mocks.db, mocks.privateStatsClient);
+  });
+
+  it('keeps a failing S3 setup from falling back to the official service', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    setViewPage(9, 200);
+    mocks.syncEnabled = true;
+    mocks.accessToken = 'official-session';
+    mocks.getPrivateStatsClient.mockRejectedValue(new Error('S3 credentials unavailable'));
+    const recorder = new TtsStatsRecorder(makeSession({ isViewAttached: true }));
+
+    recorder.onPlaybackState('playing');
+    await vi.advanceTimersByTimeAsync(60_000);
+    await recorder.stop();
+
+    expect(totalDuration()).toBeGreaterThan(0);
+    expect(mocks.pushStats).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
   });
 });

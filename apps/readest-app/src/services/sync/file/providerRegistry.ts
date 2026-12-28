@@ -11,11 +11,15 @@
  * keychain token, so it needs no settings to construct.
  */
 import type { FileSyncProvider } from './provider';
+import { withTransferLog } from './transferLog';
+import { buildBasePath, SYNC_LIBRARY_FILE } from './layout';
 import type { S3Settings, WebDAVSettings } from '@/types/settings';
 import { createWebDAVProvider } from '@/services/sync/providers/webdav/WebDAVProvider';
+import { checkConnection as checkWebDAVConnection } from '@/services/sync/providers/webdav/client';
 import { buildGoogleDriveProvider } from '@/services/sync/providers/gdrive/buildGoogleDriveProvider';
 import { buildOneDriveProvider } from '@/services/sync/providers/onedrive/buildOneDriveProvider';
 import { buildICloudProvider } from '@/services/sync/providers/icloud/buildICloudProvider';
+import { isPrivateS3Mode } from '../privateS3';
 import { createS3Provider } from '@/services/sync/providers/s3/S3Provider';
 
 export type FileSyncBackendKind = 'webdav' | 'gdrive' | 's3' | 'onedrive' | 'icloud';
@@ -45,7 +49,10 @@ export interface FileSyncBackendsSettings {
  * {@link resetFileSyncProviderCache} — their token source changes identity
  * without any key input changing.
  */
-const providerCache = new Map<FileSyncBackendKind, { key: string; provider: FileSyncProvider }>();
+const providerCache = new Map<
+  FileSyncBackendKind,
+  { key: string; provider: FileSyncProvider; logged: FileSyncProvider }
+>();
 
 const providerCacheKey = (
   kind: FileSyncBackendKind,
@@ -57,7 +64,7 @@ const providerCacheKey = (
   }
   if (kind === 's3') {
     const c = settings.s3;
-    return `s3:${c?.enabled}:${c?.endpoint}:${c?.region}:${c?.bucket}:${c?.accessKeyId}:${c?.secretAccessKey}`;
+    return `s3:${c?.enabled}:${c?.endpoint}:${c?.region}:${c?.bucket}:${c?.credentialRef}:${c?.accessKeyId}:${c?.secretAccessKey}`;
   }
   if (kind === 'onedrive') return 'onedrive';
   if (kind === 'icloud') return 'icloud';
@@ -76,10 +83,43 @@ export const resetFileSyncProviderCache = (): void => {
 export const createFileSyncProvider = async (
   kind: FileSyncBackendKind,
   settings: FileSyncBackendsSettings,
+  parentTransferId?: string,
 ): Promise<FileSyncProvider | null> => {
+  const cached = await getFileSyncProvider(kind, settings);
+  if (!cached) return null;
+  return parentTransferId
+    ? withTransferLog(cached.provider, kind, parentTransferId)
+    : cached.logged;
+};
+
+/**
+ * Read-only reachability probe. HEAD resolves null for a missing library index,
+ * which still proves the backend answered with a valid login; it throws otherwise.
+ */
+export const checkFileSyncBackend = async (
+  kind: FileSyncBackendKind,
+  settings: FileSyncBackendsSettings,
+): Promise<boolean> => {
+  const cached = await getFileSyncProvider(kind, settings);
+  if (!cached) return false;
+  const { provider } = cached;
+  const index = await provider.head(`${buildBasePath(provider.rootPath)}/${SYNC_LIBRARY_FILE}`);
+  // WebDAV answers 404 for a missing index and a missing root alike.
+  if (!index && kind === 'webdav' && settings.webdav) {
+    const { serverUrl, username, password, rootPath } = settings.webdav;
+    const root = await checkWebDAVConnection({ serverUrl, username, password }, rootPath);
+    if (root.code === 'ROOT_NOT_FOUND') throw new Error('Root directory not found');
+  }
+  return true;
+};
+
+const getFileSyncProvider = async (
+  kind: FileSyncBackendKind,
+  settings: FileSyncBackendsSettings,
+): Promise<{ key: string; provider: FileSyncProvider; logged: FileSyncProvider } | null> => {
   const key = providerCacheKey(kind, settings);
   const cached = providerCache.get(kind);
-  if (cached?.key === key) return cached.provider;
+  if (cached?.key === key) return cached;
   const provider =
     kind === 'webdav'
       ? settings.webdav
@@ -87,13 +127,19 @@ export const createFileSyncProvider = async (
         : null
       : kind === 's3'
         ? settings.s3
-          ? createS3Provider(settings.s3)
+          ? createS3Provider(
+              isPrivateS3Mode()
+                ? { ...settings.s3, accessKeyId: undefined, secretAccessKey: undefined }
+                : settings.s3,
+            )
           : null
         : kind === 'onedrive'
           ? await buildOneDriveProvider()
           : kind === 'icloud'
             ? await buildICloudProvider()
             : await buildGoogleDriveProvider();
-  if (provider) providerCache.set(kind, { key, provider });
-  return provider;
+  if (!provider) return null;
+  const entry = { key, provider, logged: withTransferLog(provider, kind) };
+  providerCache.set(kind, entry);
+  return entry;
 };

@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 const publishMock = vi.fn();
@@ -24,12 +25,17 @@ import {
   __resetSettingsSyncForTests,
   applyRemoteSettings,
   initSettingsSync,
+  publishConnectionForget,
   publishSettingsIfChanged,
+  completePrivateSettingsPull,
 } from '@/services/sync/replicaSettingsSync';
 import { useSettingsStore } from '@/store/settingsStore';
+import { DEFAULT_SYSTEM_SETTINGS } from '@/services/constants';
 import type { SystemSettings } from '@/types/settings';
 import type { EnvConfigType } from '@/services/environment';
 import type { CustomTheme } from '@/styles/themes';
+import { hlcPack } from '@/libs/crdt';
+import type { ReplicaRow } from '@/types/replica';
 
 const baseHighlight = {
   customThemes: [],
@@ -57,6 +63,118 @@ const makeSettings = (overrides: Partial<SystemSettings> = {}): SystemSettings =
   }) as unknown as SystemSettings;
 
 const makeEnvConfig = (): EnvConfigType => ({ getAppService: vi.fn() }) as unknown as EnvConfigType;
+
+test('publishes preferences edited before private S3 was first configured', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', 'true');
+  const initial = { ...DEFAULT_SYSTEM_SETTINGS } as SystemSettings;
+  initSettingsSync(initial);
+  const edited = {
+    ...initial,
+    globalViewSettings: { ...initial.globalViewSettings, userStylesheet: 'body { color: red; }' },
+  };
+  await publishSettingsIfChanged(edited);
+  expect(publishMock).not.toHaveBeenCalled();
+  const connected = {
+    ...edited,
+    s3: { enabled: true, endpoint: 'https://s3.cn-north-1.qiniucs.com', bucket: 'private-library' },
+  } as SystemSettings;
+  useSettingsStore.setState({ settings: connected });
+  await publishSettingsIfChanged(connected);
+  await completePrivateSettingsPull([]);
+  expect(publishMock).toHaveBeenCalledWith(
+    'settings',
+    expect.objectContaining({
+      patch: expect.objectContaining({
+        globalViewSettings: expect.objectContaining({ userStylesheet: 'body { color: red; }' }),
+      }),
+    }),
+    expect.any(String),
+  );
+});
+
+describe('private settings first connection', () => {
+  const connectedSettings = (): SystemSettings =>
+    ({
+      ...DEFAULT_SYSTEM_SETTINGS,
+      globalViewSettings: {
+        ...DEFAULT_SYSTEM_SETTINGS.globalViewSettings,
+        userStylesheet: 'body { color: red; }',
+      },
+      s3: {
+        ...DEFAULT_SYSTEM_SETTINGS.s3,
+        enabled: true,
+        endpoint: 'https://s3.cn-north-1.qiniucs.com',
+        bucket: 'private-library',
+      },
+    }) as SystemSettings;
+
+  test('uploads locally saved preferences after restarting before the first empty-space connection', async () => {
+    vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', 'true');
+    // These preferences came from disk at restart, not a live edit since init.
+    const connected = connectedSettings();
+    initSettingsSync({ ...connected, s3: { ...connected.s3, enabled: false } });
+    useSettingsStore.setState({ settings: connected });
+    await publishSettingsIfChanged(connected);
+    expect(publishMock).not.toHaveBeenCalled();
+    await completePrivateSettingsPull([]);
+    expect(publishMock).toHaveBeenCalledWith(
+      'settings',
+      expect.objectContaining({
+        patch: expect.objectContaining({
+          globalViewSettings: expect.objectContaining({ userStylesheet: 'body { color: red; }' }),
+        }),
+      }),
+      expect.any(String),
+    );
+  });
+
+  test('keeps existing remote preferences authoritative instead of seeding device B defaults', async () => {
+    vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', 'true');
+    const local = connectedSettings();
+    initSettingsSync(local);
+    useSettingsStore.setState({ settings: local });
+    const t = hlcPack(1_700_000_000_000, 0, 'other-device');
+    const remote: ReplicaRow = {
+      user_id: 'space',
+      kind: 'settings',
+      replica_id: 'singleton',
+      fields_jsonb: {
+        'globalViewSettings.userStylesheet': { v: 'body { color: blue; }', t, s: 'other-device' },
+      },
+      manifest_jsonb: null,
+      deleted_at_ts: null,
+      reincarnation: null,
+      updated_at_ts: t,
+      schema_version: 1,
+    };
+    applyRemoteSettings(makeEnvConfig(), {
+      name: 'singleton',
+      patch: {
+        globalViewSettings: { userStylesheet: 'body { color: blue; }' },
+      } as Partial<SystemSettings>,
+    });
+    await completePrivateSettingsPull([remote]);
+    await publishSettingsIfChanged(useSettingsStore.getState().settings);
+    expect(useSettingsStore.getState().settings.globalViewSettings.userStylesheet).toBe(
+      'body { color: blue; }',
+    );
+    expect(publishMock).not.toHaveBeenCalledWith(
+      'settings',
+      expect.objectContaining({
+        patch: expect.objectContaining({ globalViewSettings: expect.anything() }),
+      }),
+      expect.any(String),
+    );
+  });
+
+  test('does not change standard-build publish behavior after an empty pull', async () => {
+    const local = connectedSettings();
+    initSettingsSync(local);
+    useSettingsStore.setState({ settings: local });
+    await completePrivateSettingsPull([]);
+    expect(publishMock).not.toHaveBeenCalled();
+  });
+});
 
 /**
  * Opt the current test into credential sync. Most tests in this file
@@ -87,13 +205,13 @@ const setDictionarySync = (enabled: boolean): void => {
   } as never);
 };
 
-beforeEach(() => {
+beforeEach(async () => {
+  await __resetSettingsSyncForTests();
   publishMock.mockReset();
   ensurePassphraseMock.mockReset();
   ensurePassphraseMock.mockImplementation(async () => {
     isUnlocked = true;
   });
-  __resetSettingsSyncForTests();
   isUnlocked = true;
   useSettingsStore.setState({
     settings: makeSettings(),
@@ -103,8 +221,9 @@ beforeEach(() => {
   } as unknown as ReturnType<typeof useSettingsStore.getState>);
 });
 
-afterEach(() => {
-  __resetSettingsSyncForTests();
+afterEach(async () => {
+  await __resetSettingsSyncForTests();
+  vi.unstubAllEnvs();
 });
 
 describe('publishSettingsIfChanged', () => {
@@ -117,7 +236,7 @@ describe('publishSettingsIfChanged', () => {
     settings.globalReadSettings.customThemes = [];
     await publishSettingsIfChanged(settings);
     if (source === 'startup') {
-      __resetSettingsSyncForTests();
+      await __resetSettingsSyncForTests();
       initSettingsSync(settings);
     } else if (source === 'remote') {
       applyRemoteSettings(makeEnvConfig(), {
@@ -526,7 +645,7 @@ describe('publishSettingsIfChanged', () => {
       expect(patch.s3?.secretAccessKey).toBeUndefined();
     });
 
-    test('publishes S3 credentials when credentials sync is ON', async () => {
+    test('preserves the standard build’s opted-in S3 credential fields', async () => {
       await setCredentials(true);
       isUnlocked = true;
       await publishSettingsIfChanged(
@@ -863,51 +982,6 @@ describe('applyRemoteSettings', () => {
     expect(merged.includeChapterHeading).toBe(false);
   });
 
-  test('deep-merges S3 credentials without clobbering local per-device fields', () => {
-    const env = makeEnvConfig();
-    useSettingsStore.setState({
-      ...useSettingsStore.getState(),
-      settings: makeSettings({
-        s3: {
-          enabled: true,
-          endpoint: 'https://old.r2.cloudflarestorage.com',
-          region: 'auto',
-          bucket: 'old-bucket',
-          accessKeyId: 'OLD',
-          secretAccessKey: 'old-secret',
-          deviceId: 'this-device',
-          lastSyncedAt: 999,
-          providerSelectedAt: 111,
-          syncBooks: true,
-        } as unknown as SystemSettings['s3'],
-      }),
-    });
-    applyRemoteSettings(env, {
-      name: 'singleton',
-      patch: {
-        s3: {
-          endpoint: 'https://acc.r2.cloudflarestorage.com',
-          region: 'auto',
-          bucket: 'readest',
-          accessKeyId: 'AKIA',
-          secretAccessKey: 'shh',
-        },
-      } as unknown as Partial<SystemSettings>,
-    });
-    const merged = useSettingsStore.getState().settings.s3;
-    // Synced connection fields are applied.
-    expect(merged.endpoint).toBe('https://acc.r2.cloudflarestorage.com');
-    expect(merged.bucket).toBe('readest');
-    expect(merged.accessKeyId).toBe('AKIA');
-    expect(merged.secretAccessKey).toBe('shh');
-    // Per-device fields the remote patch omits must survive the merge.
-    expect(merged.enabled).toBe(true);
-    expect(merged.deviceId).toBe('this-device');
-    expect(merged.lastSyncedAt).toBe(999);
-    expect(merged.providerSelectedAt).toBe(111);
-    expect(merged.syncBooks).toBe(true);
-  });
-
   test('empty patch is a no-op', () => {
     const env = makeEnvConfig();
     const before = useSettingsStore.getState().settings;
@@ -1049,5 +1123,201 @@ describe('applyRemoteSettings', () => {
     // defaultProviderId is per-device — preserved by the deep-merge even
     // when the remote patch omits it.
     expect(merged.defaultProviderId).toBe('local-x');
+  });
+});
+
+describe('Forget a WebDAV / S3 connection (#7799)', () => {
+  // The saved connection, and what the Integrations page's Forget resets it to.
+  const connections = {
+    webdav: {
+      saved: {
+        serverUrl: 'https://dav.example.com',
+        username: 'alice',
+        password: 'hunter2',
+        rootPath: '/Books',
+      },
+      forgotten: { serverUrl: '', username: '', password: '', rootPath: '/' },
+    },
+    s3: {
+      saved: {
+        endpoint: 'https://s3.example.com',
+        region: 'eu-west-1',
+        bucket: 'books',
+        accessKeyId: 'AKID',
+        secretAccessKey: 'SECRET',
+      },
+      forgotten: { endpoint: '', region: 'auto', bucket: '', accessKeyId: '', secretAccessKey: '' },
+    },
+  } as const;
+  const kinds = ['webdav', 's3'] as const;
+  type Kind = (typeof kinds)[number];
+
+  const withConnection = (kind: Kind, values: object, enabled = false): SystemSettings =>
+    makeSettings({ [kind]: { enabled, ...values } } as Partial<SystemSettings>);
+
+  const flushHashWrites = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  beforeEach(() => {
+    enableCredentialsSync();
+  });
+
+  const clearedLogin = {
+    webdav: ['webdav.username', 'webdav.password'],
+    s3: ['s3.accessKeyId', 's3.secretAccessKey'],
+  };
+
+  // What the Integrations page does: write the cleared connection, then publish it.
+  const forget = async (kind: Kind, credentials = true) => {
+    useSettingsStore.setState({
+      ...useSettingsStore.getState(),
+      settings: withConnection(kind, connections[kind].forgotten),
+    });
+    if (credentials) enableCredentialsSync();
+    await publishConnectionForget(kind);
+  };
+
+  test.each(kinds)('Forget publishes the cleared %s connection, login included', async (kind) => {
+    await publishSettingsIfChanged(withConnection(kind, connections[kind].saved));
+    publishMock.mockClear();
+
+    await forget(kind);
+
+    expect(publishMock).toHaveBeenCalledTimes(1);
+    const [, record, , , cleared] = publishMock.mock.calls[0]!;
+    expect(record.patch[kind]).toEqual(connections[kind].forgotten);
+    expect(cleared).toEqual(clearedLogin[kind]);
+
+    // Recorded as published: the next save does not send it again.
+    publishMock.mockClear();
+    await publishSettingsIfChanged(useSettingsStore.getState().settings);
+    expect(publishMock).not.toHaveBeenCalled();
+  });
+
+  test('Forget clears the login with credentials sync off and the session locked, without a passphrase prompt', async () => {
+    isUnlocked = false;
+
+    await forget('webdav', false);
+
+    expect(ensurePassphraseMock).not.toHaveBeenCalled();
+    expect(publishMock.mock.calls[0]![4]).toEqual(clearedLogin.webdav);
+  });
+
+  test('Forget waits for a publish pass already in flight, so the cleared values are stamped last', async () => {
+    await publishSettingsIfChanged(withConnection('webdav', connections.webdav.saved));
+    publishMock.mockClear();
+
+    // A new password still on its way out when Forget is pressed.
+    const inFlight = publishSettingsIfChanged(
+      withConnection('webdav', { ...connections.webdav.saved, password: 'new-pass' }),
+    );
+    await forget('webdav');
+    await inFlight;
+
+    const webdavPatches = publishMock.mock.calls.map(([, record]) => record.patch.webdav);
+    expect(webdavPatches[0]).toMatchObject({ password: 'new-pass' });
+    expect(webdavPatches.at(-1)).toEqual(connections.webdav.forgotten);
+  });
+
+  test('Forget uploads the reset it saved, and a Connect saved while it waited publishes after it', async () => {
+    await publishSettingsIfChanged(withConnection('webdav', connections.webdav.saved));
+    publishMock.mockClear();
+    useSettingsStore.setState({
+      ...useSettingsStore.getState(),
+      settings: withConnection('webdav', connections.webdav.forgotten),
+    });
+    enableCredentialsSync();
+
+    const forgetting = publishConnectionForget('webdav');
+    // Another server connected before the Forget's upload went out.
+    const other = {
+      serverUrl: 'https://other.example.com',
+      username: 'bob',
+      password: 'pw2',
+      rootPath: '/Other',
+    };
+    useSettingsStore.setState({
+      ...useSettingsStore.getState(),
+      settings: withConnection('webdav', other, true),
+    });
+    enableCredentialsSync();
+    await forgetting;
+
+    await vi.waitFor(() => expect(publishMock).toHaveBeenCalledTimes(2));
+    const [forgot, connected] = publishMock.mock.calls.map(([, record]) => record.patch.webdav);
+    expect(forgot).toEqual(connections.webdav.forgotten);
+    expect(connected).toMatchObject(other);
+  });
+
+  test('the reset between specs lets a pass still uploading finish first, so the next spec starts clean (#7845)', async () => {
+    let release = () => {};
+    publishMock.mockImplementationOnce(() => new Promise<void>((resolve) => (release = resolve)));
+    const saved = withConnection('webdav', connections.webdav.saved);
+    const uploading = publishSettingsIfChanged(saved);
+    await vi.waitFor(() => expect(publishMock).toHaveBeenCalledTimes(1));
+
+    const resetting = __resetSettingsSyncForTests();
+    release();
+    await Promise.all([uploading, resetting]);
+
+    // Nothing the pass stamped survives the reset, so the connection publishes again.
+    publishMock.mockClear();
+    await publishSettingsIfChanged(saved);
+    expect(publishMock.mock.calls[0]?.[1].patch.webdav).toMatchObject(connections.webdav.saved);
+  });
+
+  test.each(kinds)('a %s field cleared without Forget still stays local', async (kind) => {
+    await publishSettingsIfChanged(withConnection(kind, connections[kind].saved));
+    publishMock.mockClear();
+
+    await publishSettingsIfChanged(withConnection(kind, connections[kind].forgotten));
+
+    // Only the non-empty defaults (rootPath '/', region 'auto') diff and ship.
+    const shipped = publishMock.mock.calls[0]?.[1].patch[kind] ?? {};
+    expect(Object.values(shipped)).not.toContain('');
+  });
+
+  test('a Forget leaves no lasting permission to publish cleared fields', async () => {
+    await forget('webdav');
+    // Reconnect, then clear the fields some other way than Forget.
+    await publishSettingsIfChanged(withConnection('webdav', connections.webdav.saved));
+    publishMock.mockClear();
+
+    await publishSettingsIfChanged(withConnection('webdav', connections.webdav.forgotten));
+
+    const shipped = publishMock.mock.calls[0]?.[1].patch.webdav ?? {};
+    expect(Object.values(shipped)).not.toContain('');
+  });
+
+  test.each(
+    kinds,
+  )('a device still connected to %s keeps its copy when another device forgets it', async (kind) => {
+    const connected = withConnection(kind, connections[kind].saved, true);
+    useSettingsStore.setState({ ...useSettingsStore.getState(), settings: connected });
+    enableCredentialsSync();
+    await publishSettingsIfChanged(useSettingsStore.getState().settings);
+    publishMock.mockClear();
+
+    applyRemoteSettings(makeEnvConfig(), {
+      name: 'singleton',
+      patch: { [kind]: connections[kind].forgotten } as Partial<SystemSettings>,
+    });
+    await flushHashWrites();
+
+    expect(useSettingsStore.getState().settings[kind]).toMatchObject(connections[kind].saved);
+    // Its copy is not mistaken for a new value and uploaded again.
+    await publishSettingsIfChanged(useSettingsStore.getState().settings);
+    expect(publishMock).not.toHaveBeenCalled();
+  });
+
+  test.each(kinds)('a device not connected to %s drops the forgotten connection', async (kind) => {
+    const disconnected = withConnection(kind, connections[kind].saved, false);
+    useSettingsStore.setState({ ...useSettingsStore.getState(), settings: disconnected });
+
+    applyRemoteSettings(makeEnvConfig(), {
+      name: 'singleton',
+      patch: { [kind]: connections[kind].forgotten } as Partial<SystemSettings>,
+    });
+
+    expect(useSettingsStore.getState().settings[kind]).toMatchObject(connections[kind].forgotten);
   });
 });

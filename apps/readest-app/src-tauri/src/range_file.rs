@@ -73,7 +73,7 @@ fn parse_query(uri_query: Option<&str>) -> Option<RangeQuery> {
 /// `..`/symlinks) for existing files, so this is redundant for the security
 /// outcome — but it fails closed and keeps the handler obviously-correct
 /// instead of relying on that canonicalization subtlety.
-fn is_safe_path(path: &Path) -> bool {
+pub(crate) fn is_safe_path(path: &Path) -> bool {
     path.is_absolute()
         && !path.to_string_lossy().contains('\0')
         && !path.components().any(|c| matches!(c, Component::ParentDir))
@@ -244,10 +244,11 @@ mod tests {
 
     #[test]
     fn safe_path_accepts_absolute_traversal_free() {
-        assert!(is_safe_path(Path::new(
-            "/data/user/0/com.bilingify.readest/Readest/Books/a.epub"
-        )));
-        assert!(is_safe_path(Path::new("/书/堂吉诃德.mobi")));
+        let root = Path::new(if cfg!(windows) { "C:/" } else { "/" });
+        assert!(is_safe_path(
+            &root.join("data/user/0/com.bilingify.readest/Readest/Books/a.epub")
+        ));
+        assert!(is_safe_path(&root.join("书/堂吉诃德.mobi")));
     }
 
     #[test]

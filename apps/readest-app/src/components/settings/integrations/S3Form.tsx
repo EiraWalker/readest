@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { MdVisibility, MdVisibilityOff } from 'react-icons/md';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation, type TranslationFunc } from '@/hooks/useTranslation';
@@ -7,9 +7,11 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { eventDispatcher } from '@/utils/event';
 import { FileSyncError } from '@/services/sync/file/provider';
 import { createS3Provider } from '@/services/sync/providers/s3/S3Provider';
+import { clearS3Credentials, saveS3Credentials } from '@/services/sync/providers/s3/credentials';
+import { getPrivateS3Identity, isPrivateS3Mode } from '@/services/sync/privateS3';
 import { SectionTitle } from '../primitives';
 import FileSyncForm from './FileSyncForm';
-import { persistCloudProviderEnabled } from './cloudSync';
+import { forgetCloudProviderConnection, persistCloudProviderEnabled } from './cloudSync';
 
 /**
  * Translate a connection-probe failure into a user-facing string. Each branch
@@ -42,15 +44,24 @@ const formatConnectError = (_: TranslationFunc, e: unknown): string => {
  *   settings, so a previously-configured bucket reconnects in one click).
  *   Connect probes the bucket with one signed listing — wrong keys surface as
  *   an auth failure, a wrong bucket as not-found — then turns S3 on. Every
- *   other provider is left exactly as it was (#5062).
+ *   other provider is left exactly as it was (#5062). Forget removes the
+ *   saved bucket here and in Readest Cloud (#7799).
  */
 const S3Form: React.FC = () => {
   const _ = useTranslation();
   const { settings, setSettings, saveSettings } = useSettingsStore();
-  const { envConfig } = useEnv();
+  const { envConfig, appService } = useEnv();
 
   const stored = settings.s3;
   const isActive = !!stored?.enabled;
+  const useSecureStorage = isPrivateS3Mode();
+  const hasSavedConnection = !!(
+    stored?.endpoint ||
+    stored?.bucket ||
+    stored?.credentialRef ||
+    stored?.accessKeyId ||
+    stored?.secretAccessKey
+  );
 
   const [endpoint, setEndpoint] = useState(stored?.endpoint || '');
   const [region, setRegion] = useState(stored?.region || 'auto');
@@ -58,9 +69,28 @@ const S3Form: React.FC = () => {
   const [accessKeyId, setAccessKeyId] = useState(stored?.accessKeyId || '');
   const [secretAccessKey, setSecretAccessKey] = useState(stored?.secretAccessKey || '');
   const [isConnecting, setIsConnecting] = useState(false);
+  const [isForgetting, setIsForgetting] = useState(false);
   const [showSecret, setShowSecret] = useState(false);
 
-  const canSubmit = !!(endpoint && bucket && accessKeyId && secretAccessKey);
+  // Drop the drafts once the saved connection is gone, whether this window,
+  // another window or another device forgot it: useState keeps its initial
+  // values, and Connect would otherwise save the forgotten bucket again.
+  useEffect(() => {
+    if (hasSavedConnection) return;
+    setEndpoint('');
+    setRegion('auto');
+    setBucket('');
+    setAccessKeyId('');
+    setSecretAccessKey('');
+    setShowSecret(false);
+  }, [hasSavedConnection]);
+
+  const hasDraftKeys = !!(accessKeyId && secretAccessKey);
+  const canSubmit = !!(
+    endpoint &&
+    bucket &&
+    (hasDraftKeys || (useSecureStorage && stored?.credentialRef))
+  );
 
   const handleConnect = async () => {
     if (!canSubmit) return;
@@ -69,30 +99,87 @@ const S3Form: React.FC = () => {
       endpoint: endpoint.trim(),
       region: region.trim() || 'auto',
       bucket: bucket.trim(),
-      accessKeyId: accessKeyId.trim(),
-      secretAccessKey: secretAccessKey.trim(),
+      ...(hasDraftKeys
+        ? { accessKeyId: accessKeyId.trim(), secretAccessKey: secretAccessKey.trim() }
+        : { credentialRef: stored?.credentialRef }),
     };
+    let newCredentialRef: string | undefined;
+    const previous = useSettingsStore.getState().settings;
+    if (isPrivateS3Mode()) {
+      const nextSpace = getPrivateS3Identity({
+        ...previous,
+        s3: { ...previous.s3, ...draft, enabled: true },
+      });
+      const previousSpace = getPrivateS3Identity({
+        ...previous,
+        s3: { ...previous.s3, enabled: true },
+      });
+      if (
+        !nextSpace ||
+        (previous.s3.endpoint && previous.s3.bucket && previousSpace !== nextSpace)
+      ) {
+        eventDispatcher.dispatch('toast', {
+          type: 'error',
+          message: !nextSpace
+            ? _('An HTTPS S3 endpoint and bucket are required.')
+            : _('Use a separate library to connect a different S3 space.'),
+        });
+        setIsConnecting(false);
+        return;
+      }
+    }
     try {
       // One signed listing under the sync namespace validates endpoint,
       // bucket, and keys in a single round-trip (empty result included).
       await createS3Provider(draft).list('/Readest');
+      newCredentialRef =
+        useSecureStorage && hasDraftKeys
+          ? await saveS3Credentials({
+              accessKeyId: accessKeyId.trim(),
+              secretAccessKey: secretAccessKey.trim(),
+            })
+          : undefined;
+      const credentialRef = newCredentialRef ?? stored?.credentialRef;
+      await persistCloudProviderEnabled(envConfig, 's3', true, (s) => {
+        const next = {
+          ...s,
+          s3: {
+            ...s.s3,
+            endpoint: draft.endpoint,
+            region: draft.region,
+            bucket: draft.bucket,
+            credentialRef,
+          },
+        };
+        if (useSecureStorage) {
+          delete next.s3.accessKeyId;
+          delete next.s3.secretAccessKey;
+        } else {
+          next.s3.accessKeyId = accessKeyId.trim();
+          next.s3.secretAccessKey = secretAccessKey.trim();
+          delete next.s3.credentialRef;
+        }
+        return next;
+      });
+      if (useSecureStorage) {
+        setAccessKeyId('');
+        setSecretAccessKey('');
+      }
+      if (isPrivateS3Mode()) window.dispatchEvent(new Event('private-s3-configured'));
+      if (newCredentialRef && stored?.credentialRef) {
+        void clearS3Credentials(stored.credentialRef).catch(() => {});
+      }
+      eventDispatcher.dispatch('toast', { type: 'info', message: _('Connected') });
     } catch (e) {
+      setSettings({ ...useSettingsStore.getState().settings, s3: previous.s3 });
+      if (newCredentialRef) void clearS3Credentials(newCredentialRef).catch(() => {});
       eventDispatcher.dispatch('toast', {
         type: 'error',
         message: `${_('Failed to connect')}: ${formatConnectError(_, e)}`,
       });
+    } finally {
       setIsConnecting(false);
-      return;
     }
-    // Merge the connection into the s3 slice (preserving deviceId and
-    // sub-toggles), then switch S3 on. persistCloudProviderEnabled owns
-    // activation, persistence, and the cross-window provider broadcast.
-    await persistCloudProviderEnabled(envConfig, 's3', true, (s) => ({
-      ...s,
-      s3: { ...s.s3, ...draft },
-    }));
-    setIsConnecting(false);
-    eventDispatcher.dispatch('toast', { type: 'info', message: _('Connected') });
   };
 
   const handleDisconnect = async () => {
@@ -101,6 +188,22 @@ const S3Form: React.FC = () => {
     await persistCloudProviderEnabled(envConfig, 's3', false);
     setShowSecret(false);
     eventDispatcher.dispatch('toast', { type: 'info', message: _('Disconnected') });
+  };
+
+  const handleForget = async () => {
+    const confirmed = await appService?.ask(
+      _(
+        'Forget this S3 bucket? Its endpoint and keys are removed from this device, from Readest Cloud and from your other devices that are not connected to it. Files in the bucket are not touched.',
+      ),
+    );
+    if (!confirmed) return;
+    // Connect waits: a bucket saved before the Forget's upload went out would race it.
+    setIsForgetting(true);
+    try {
+      await forgetCloudProviderConnection(envConfig, 's3');
+    } finally {
+      setIsForgetting(false);
+    }
   };
 
   const persistS3 = async (patch: Partial<typeof stored>) => {
@@ -240,10 +343,21 @@ const S3Form: React.FC = () => {
         </div>
       </div>
 
-      <div className='flex justify-end pt-1'>
+      <div className='flex items-center justify-end gap-2 pt-1'>
+        {hasSavedConnection && !useSecureStorage && (
+          <button
+            type='button'
+            onClick={handleForget}
+            // A pending Connect would save the bucket again after a Forget.
+            disabled={isConnecting}
+            className='text-error me-auto min-h-11 min-w-11 cursor-pointer text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50'
+          >
+            {_('Forget')}
+          </button>
+        )}
         <button
           type='submit'
-          disabled={isConnecting || !canSubmit}
+          disabled={isConnecting || isForgetting || !canSubmit}
           className={clsx(
             'btn btn-contrast',
             'h-10 min-h-10 rounded-lg border-0 px-5 text-sm font-medium',

@@ -1,7 +1,11 @@
-import { describe, test, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, test, expect, vi } from 'vitest';
 import type { Book } from '@/types/book';
+import type { NativeAppService } from '@/services/nativeAppService';
+import { mkdir } from '@tauri-apps/plugin-fs';
 
 const osTypeMock = vi.fn().mockReturnValue('macos');
+const selectDirectoryMock = vi.fn<() => Promise<{ path?: string; cancelled: boolean }>>();
+const openDialogMock = vi.fn().mockResolvedValue(null);
 const invokeMock = vi.fn<(command: string, args?: unknown) => Promise<unknown>>();
 invokeMock.mockResolvedValue(undefined);
 type CoverEventCallback = (event: {
@@ -71,7 +75,7 @@ vi.mock('@/store/libraryStore', () => ({
 }));
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
-  open: vi.fn().mockResolvedValue(null),
+  open: (...args: unknown[]) => openDialogMock(...args),
   save: vi.fn().mockResolvedValue(null),
   ask: vi.fn().mockResolvedValue(true),
 }));
@@ -87,6 +91,7 @@ vi.mock('@tauri-apps/api/path', () => ({
 }));
 
 vi.mock('@/utils/bridge', () => ({
+  selectDirectory: () => selectDirectoryMock(),
   copyURIToPath: vi.fn().mockResolvedValue({ path: '' }),
   getStorefrontRegionCode: vi.fn().mockResolvedValue({ regionCode: null }),
   hasAmbientLightSensor: vi.fn().mockResolvedValue({ available: false }),
@@ -107,12 +112,79 @@ vi.mock('@/services/settingsService', () => ({
   saveSettings: vi.fn().mockResolvedValue(undefined),
 }));
 
+// These capability/path checks do not load documents or call the official cloud.
+vi.mock('@/services/cloudService', () => ({}));
+vi.mock('@/libs/document', () => ({ DocumentLoader: class {} }));
+vi.mock('@/utils/supabase', () => ({ supabase: {} }));
+
 async function loadServiceWithOS(os: 'macos' | 'windows' | 'linux' | 'ios' | 'android') {
   osTypeMock.mockReturnValue(os);
   vi.resetModules();
   const mod = await import('@/services/nativeAppService');
   return new mod.NativeAppService();
 }
+
+describe.each([
+  {
+    os: 'android',
+    execDir: '/system/bin',
+    settingsDir: '/tmp/app-config',
+    booksDir: '/tmp/app-data',
+  },
+  {
+    os: 'ios',
+    execDir: '/bundle/App.app',
+    settingsDir: '/tmp/app-config',
+    booksDir: '/tmp/app-data',
+  },
+  {
+    os: 'windows',
+    execDir: '/programs/readest',
+    settingsDir: '/programs/readest/ReadestPrivate',
+    booksDir: '/programs/readest/ReadestPrivate',
+  },
+] as const)('NativeAppService private S3 storage on $os', ({
+  os,
+  execDir,
+  settingsDir,
+  booksDir,
+}) => {
+  let service: NativeAppService;
+  beforeEach(async () => {
+    vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', 'true');
+    vi.stubEnv('NEXT_PUBLIC_PORTABLE_APP', 'true');
+    vi.mocked(mkdir).mockImplementation(async (path) => {
+      if (String(path).startsWith('/system/') || String(path).startsWith('/bundle/')) {
+        throw new Error('Executable directory is read-only');
+      }
+    });
+    invokeMock.mockImplementation(async (command) =>
+      command === 'get_executable_dir' ? execDir : undefined,
+    );
+    service = await loadServiceWithOS(os);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    invokeMock.mockResolvedValue(undefined);
+    vi.mocked(mkdir).mockResolvedValue(undefined);
+  });
+
+  test('uses a writable data root and keeps settings separate from a chosen book root', async () => {
+    await expect(service.init()).resolves.toBeUndefined();
+    expect(service.isPortableApp).toBe(os === 'windows');
+    expect(await service.resolveFilePath('settings.json', 'Settings')).toBe(
+      `${settingsDir}/settings.json`,
+    );
+    expect(await service.fs.getPrefix('Books')).toBe(`${booksDir}/Readest/Books`);
+    await service.setCustomRootDir('/chosen/library');
+    expect(await service.resolveFilePath('settings.json', 'Settings')).toBe(
+      `${settingsDir}/settings.json`,
+    );
+    expect(service.localBooksDir).toBe('/chosen/library/Readest/Books');
+    expect(await service.fs.getPrefix('Cache')).toBe('/tmp/app-cache');
+  });
+});
 
 describe('NativeAppService canvas filter capability', () => {
   test('the Chromium platforms support canvas filters', async () => {
@@ -332,5 +404,55 @@ describe('NativeAppService rounded-window capability', () => {
   test('Windows does not use a rounded (transparent) window', async () => {
     const service = await loadServiceWithOS('windows');
     expect(service.hasRoundedWindow).toBe(false);
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe('NativeAppService folder import', () => {
+  test.each([
+    ['ios', 'appstore', true],
+    ['ios', 'readest', true],
+    ['macos', 'appstore', false],
+    ['macos', 'readest', true],
+    ['android', 'playstore', true],
+    ['android', 'readest', true],
+    ['windows', 'readest', true],
+    ['linux', 'readest', true],
+  ] as const)('%s / %s: directory import is %s', async (os, channel, enabled) => {
+    vi.stubEnv('NEXT_PUBLIC_DIST_CHANNEL', channel);
+    const service = await loadServiceWithOS(os);
+    expect(service.canReadExternalDir).toBe(enabled);
+    if (channel === 'appstore') {
+      expect(service.canCustomizeRootDir).toBe(false);
+    }
+  });
+
+  test('iOS App Store folder selection uses the native picker and grants the selected path', async () => {
+    vi.stubEnv('NEXT_PUBLIC_DIST_CHANNEL', 'appstore');
+    const service = await loadServiceWithOS('ios');
+    const path = '/private/var/mobile/Library/Mobile Documents/example/Books';
+    selectDirectoryMock.mockResolvedValueOnce({ path, cancelled: false });
+    invokeMock.mockClear();
+    openDialogMock.mockClear();
+
+    expect(await service.selectDirectory()).toBe(path);
+    expect(selectDirectoryMock).toHaveBeenCalled();
+    expect(openDialogMock).not.toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith('allow_paths_in_scopes', {
+      paths: [path],
+      isDirectory: true,
+    });
+  });
+
+  test('cancelling the iOS folder picker grants no path', async () => {
+    const service = await loadServiceWithOS('ios');
+    selectDirectoryMock.mockResolvedValueOnce({ cancelled: true });
+    invokeMock.mockClear();
+
+    expect(await service.selectDirectory()).toBe('');
+    expect(invokeMock).not.toHaveBeenCalledWith('allow_paths_in_scopes', expect.anything());
   });
 });

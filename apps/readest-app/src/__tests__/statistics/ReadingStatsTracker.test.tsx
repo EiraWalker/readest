@@ -1,5 +1,7 @@
+// @vitest-environment happy-dom
 import { act, cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Window } from 'happy-dom';
 import type { BookProgress } from '@/types/book';
 
 const mocks = vi.hoisted(() => ({
@@ -7,15 +9,29 @@ const mocks = vi.hoisted(() => ({
   getBookData: vi.fn(() => null as unknown),
   progress: null as BookProgress | null,
   playbackState: null as 'playing' | 'paused' | null,
+  syncIdentity: null as string | null,
+  syncEnabled: false,
+  privateStatsClient: {},
+  getPrivateStatsClient: vi.fn(),
+  pullStats: vi.fn(),
+  pushStats: vi.fn(),
   db: {
-    upsertBook: vi.fn(),
-    insertPageEvent: vi.fn(),
-    recomputeBookTotals: vi.fn(),
+    recordEvents: vi.fn(),
+    insertReadingSpeed: vi.fn().mockResolvedValue(undefined),
   },
 }));
 
 vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({ appService: {} }) }));
 vi.mock('@/context/AuthContext', () => ({ useAuth: () => ({ user: null }) }));
+vi.mock('@/hooks/useSyncIdentity', () => ({ useSyncIdentity: () => mocks.syncIdentity }));
+vi.mock('@/services/sync/privateS3Runtime', () => ({
+  getPrivateS3StatsClient: mocks.getPrivateStatsClient,
+}));
+vi.mock('@/store/settingsStore', () => ({
+  useSettingsStore: {
+    getState: () => ({ settings: { bookorbit: { enabled: false }, grimmory: { enabled: false } } }),
+  },
+}));
 vi.mock('@/store/readerProgressStore', () => ({
   useBookProgress: () => mocks.progress,
   getBookProgress: () => mocks.progress,
@@ -27,10 +43,12 @@ vi.mock('@/services/statistics/statisticsDb', () => ({
   StatisticsDb: { open: mocks.open },
 }));
 vi.mock('@/services/statistics/statsSync', () => ({
-  pushStats: vi.fn(),
-  pullStats: vi.fn(),
+  pushStats: mocks.pushStats,
+  pullStats: mocks.pullStats,
 }));
-vi.mock('@/services/sync/syncCategories', () => ({ isSyncCategoryEnabled: () => false }));
+vi.mock('@/services/sync/syncCategories', () => ({
+  isSyncCategoryEnabled: () => mocks.syncEnabled,
+}));
 vi.mock('@/libs/sync', () => ({ SyncClient: class {} }));
 vi.mock('@/services/tts/TTSSessionManager', () => ({
   ttsSessionManager: {
@@ -46,11 +64,18 @@ import ReadingStatsTracker from '@/app/reader/components/ReadingStatsTracker';
 describe('ReadingStatsTracker', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.syncIdentity = null;
+    mocks.syncEnabled = false;
+    mocks.getPrivateStatsClient.mockResolvedValue(null);
+    mocks.pullStats.mockResolvedValue(undefined);
+    mocks.pushStats.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    mocks.syncIdentity = null;
+    mocks.syncEnabled = false;
   });
 
   it('contains a database-open failure instead of leaking an unhandled rejection', async () => {
@@ -62,6 +87,19 @@ describe('ReadingStatsTracker', () => {
 
     await waitFor(() => {
       expect(warn).toHaveBeenCalledWith('[stats] background operation failed:', error);
+    });
+  });
+
+  it('pulls from the configured S3 space without an official account', async () => {
+    mocks.syncIdentity = 'private-space';
+    mocks.syncEnabled = true;
+    mocks.open.mockResolvedValueOnce(mocks.db);
+    mocks.getPrivateStatsClient.mockResolvedValue(mocks.privateStatsClient);
+
+    render(<ReadingStatsTracker bookKey='book-1' />);
+
+    await waitFor(() => {
+      expect(mocks.pullStats).toHaveBeenCalledWith(mocks.db, mocks.privateStatsClient);
     });
   });
 });
@@ -93,9 +131,7 @@ describe('ReadingStatsTracker while TTS plays', () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
     mocks.open.mockResolvedValue(mocks.db);
-    mocks.db.upsertBook.mockResolvedValue(1);
-    mocks.db.insertPageEvent.mockResolvedValue(undefined);
-    mocks.db.recomputeBookTotals.mockResolvedValue(undefined);
+    mocks.db.recordEvents.mockResolvedValue(undefined);
     mocks.getBookData.mockReturnValue({
       book: { hash: 'md5-1', title: 'Book', author: 'Author' },
     } as unknown as null);
@@ -118,7 +154,44 @@ describe('ReadingStatsTracker while TTS plays', () => {
     rerender(<ReadingStatsTracker bookKey={BOOK_KEY} />);
     await settle();
 
-    expect(mocks.db.insertPageEvent).toHaveBeenCalled();
+    expect(mocks.db.recordEvents).toHaveBeenCalled();
+  });
+
+  // A page of `words` words followed by the next page's text.
+  const pageOf = (words: number) => {
+    const doc = new Window().document as unknown as Document;
+    const page = 'word '.repeat(words);
+    const text = doc.createTextNode(`${page}The next page.`);
+    doc.body.append(text);
+    return (current: number) => {
+      setPage(current);
+      const range = doc.createRange();
+      range.setStart(text, current ? page.length : 0);
+      range.setEnd(text, current ? text.length : page.length - 1);
+      mocks.progress = { ...mocks.progress!, index: 0, range };
+    };
+  };
+
+  it.each([
+    [80, 20_000],
+    // A desktop two-page spread read at 250 words/min outlasts the idle timeout.
+    [750, 180_000],
+  ])('records the %i words passed during a forward turn after %i ms', async (words, ms) => {
+    const openPage = pageOf(words);
+    const startTimeMs = Date.now();
+    openPage(0);
+    const { rerender } = mount();
+    await settle(ms);
+    openPage(1);
+    rerender(<ReadingStatsTracker bookKey={BOOK_KEY} />);
+    await settle();
+
+    expect(mocks.db.insertReadingSpeed).toHaveBeenCalledWith('md5-1', {
+      unit: 'words',
+      count: words,
+      startTimeMs,
+      durationMs: ms,
+    });
   });
 
   it('stops recording page dwell while TTS is playing', async () => {
@@ -134,7 +207,7 @@ describe('ReadingStatsTracker while TTS plays', () => {
     rerender(<ReadingStatsTracker bookKey={BOOK_KEY} />);
     await settle();
 
-    expect(mocks.db.insertPageEvent).not.toHaveBeenCalled();
+    expect(mocks.db.recordEvents).not.toHaveBeenCalled();
   });
 
   it('resumes recording once TTS stops', async () => {
@@ -149,7 +222,7 @@ describe('ReadingStatsTracker while TTS plays', () => {
     rerender(<ReadingStatsTracker bookKey={BOOK_KEY} />);
     await settle();
 
-    expect(mocks.db.insertPageEvent).toHaveBeenCalled();
+    expect(mocks.db.recordEvents).toHaveBeenCalled();
   });
 
   it('starts dormant when mounted into an already-playing session', async () => {
@@ -162,7 +235,7 @@ describe('ReadingStatsTracker while TTS plays', () => {
     rerender(<ReadingStatsTracker bookKey={BOOK_KEY} />);
     await settle();
 
-    expect(mocks.db.insertPageEvent).not.toHaveBeenCalled();
+    expect(mocks.db.recordEvents).not.toHaveBeenCalled();
   });
 
   it('keeps recording when another book is the one being read aloud', async () => {
@@ -175,6 +248,6 @@ describe('ReadingStatsTracker while TTS plays', () => {
     rerender(<ReadingStatsTracker bookKey={BOOK_KEY} />);
     await settle();
 
-    expect(mocks.db.insertPageEvent).toHaveBeenCalled();
+    expect(mocks.db.recordEvents).toHaveBeenCalled();
   });
 });

@@ -1,4 +1,4 @@
-import { getPdfTextFromRange, getPdfTextLayer } from '@/utils/pdfText';
+import { getPdfCaretPosition, getPdfTextFromRange, getPdfTextLayer } from '@/utils/pdfText';
 
 export interface Frame {
   top: number;
@@ -517,6 +517,76 @@ export const extendSelectionFromContents = (
   return false;
 };
 
+// Vim visual-mode motions (#7281): move the selection's moving end (its focus)
+// the way vim moves the cursor. Directions are logical, so RTL text follows.
+type Direction = 'forward' | 'backward';
+const VIM_MOTIONS: Record<string, [Direction, string]> = {
+  h: ['backward', 'character'],
+  l: ['forward', 'character'],
+  b: ['backward', 'word'],
+  j: ['forward', 'line'],
+  k: ['backward', 'line'],
+  $: ['forward', 'lineboundary'],
+  '(': ['backward', 'sentence'],
+  ')': ['forward', 'sentence'],
+};
+
+const isSpaceAtFocus = (sel: Selection, dir: Direction) => {
+  const node = sel.focusNode;
+  if (node?.nodeType !== Node.TEXT_NODE) return false;
+  const text = node.textContent ?? '';
+  const ch = dir === 'forward' ? text[sel.focusOffset] : text[sel.focusOffset - 1];
+  return !!ch && /\s/.test(ch);
+};
+
+const skipSpaces = (sel: Selection, dir: Direction) => {
+  while (isSpaceAtFocus(sel, dir)) {
+    const { focusNode, focusOffset } = sel;
+    sel.modify('extend', dir, 'character');
+    if (sel.focusNode === focusNode && sel.focusOffset === focusOffset) return;
+  }
+};
+
+export const applyVimMotion = (sel: Selection, key: string): boolean => {
+  if (key === 'o') {
+    const { anchorNode, anchorOffset, focusNode, focusOffset } = sel;
+    if (!anchorNode || !focusNode) return false;
+    sel.setBaseAndExtent(focusNode, focusOffset, anchorNode, anchorOffset);
+  } else if (key === 'w') {
+    // Start of the next word. A forward word step lands on the word's end on
+    // macOS and past the next space on Windows; skipping spaces evens them out.
+    if (!isSpaceAtFocus(sel, 'forward')) sel.modify('extend', 'forward', 'word');
+    skipSpaces(sel, 'forward');
+  } else if (key === 'e') {
+    // End of the next word, without the space Windows' word step takes along.
+    skipSpaces(sel, 'forward');
+    sel.modify('extend', 'forward', 'word');
+    skipSpaces(sel, 'backward');
+  } else if (key === '}') {
+    // End of the paragraph, then the next one on a repeat. Chromium's
+    // `paragraph` step keeps the caret's x like a line step, so step over the
+    // edge and go to the boundary instead.
+    sel.modify('extend', 'forward', 'character');
+    sel.modify('extend', 'forward', 'paragraphboundary');
+  } else if (key === '0' || key === '{') {
+    // Start of the line, or of the paragraph (the one before on a repeat).
+    // Chromium won't extend a forward selection back to a boundary, so move a
+    // collapsed caret there and re-extend from the anchor.
+    const { anchorNode, anchorOffset, focusNode } = sel;
+    if (!anchorNode || !focusNode) return false;
+    sel.collapse(focusNode, sel.focusOffset);
+    if (key === '{') sel.modify('move', 'backward', 'character');
+    sel.modify('move', 'backward', key === '0' ? 'lineboundary' : 'paragraphboundary');
+    if (!sel.focusNode) return false;
+    sel.setBaseAndExtent(anchorNode, anchorOffset, sel.focusNode, sel.focusOffset);
+  } else {
+    const motion = VIM_MOTIONS[key];
+    if (!motion) return false;
+    sel.modify('extend', motion[0], motion[1]);
+  }
+  return true;
+};
+
 export const snapRangeToWords = (range: Range): void => {
   if (typeof Intl === 'undefined' || !Intl.Segmenter) return;
 
@@ -720,6 +790,68 @@ export const trimRangeWhitespaceAroundPoint = (
   return true;
 };
 
+// A footnote marker right after a word joins it in a native word selection
+// (letters followed by digits make one word), so a double-click or long-press
+// on "fox¹" picked "fox1" (#6803). Markers are a noteref link or a superscript
+// or link holding only a marker, as Read Aloud skips them.
+const NOTE_MARKER_TEXT = /^\s*[[(]?[*\d\u2020\u2021\u00a7]+[)\]]?\s*$/;
+
+const isNoteMarker = (el: Element): boolean => {
+  if (!NOTE_MARKER_TEXT.test(el.textContent ?? '')) return false;
+  const type = el.getAttribute('epub:type') ?? '';
+  return (
+    el.localName === 'sup' ||
+    (el.localName === 'a' && el.hasAttribute('href')) ||
+    /\bnoteref\b/.test(type) ||
+    el.getAttribute('role') === 'doc-noteref'
+  );
+};
+
+const outermostNoteMarker = (node: Node): Element | null => {
+  let marker: Element | null = null;
+  for (
+    let el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+    el;
+    el = el.parentElement
+  ) {
+    if (isNoteMarker(el)) marker = el;
+    else if (marker) break;
+  }
+  return marker;
+};
+
+const markerAtBoundary = (container: Node, offset: number, side: 'start' | 'end') => {
+  if (container.nodeType === Node.ELEMENT_NODE) {
+    const child = container.childNodes[side === 'end' ? offset - 1 : offset];
+    return child?.nodeType === Node.ELEMENT_NODE && isNoteMarker(child as Element)
+      ? (child as Element)
+      : null;
+  }
+  return outermostNoteMarker(container);
+};
+
+// Drop a footnote marker from either end of a word selection. Only for a
+// captured Range snapshot (see trimRangeWhitespaceAroundPoint); a selection
+// that is nothing but the marker is left as it is.
+export const trimNoteMarkersFromWordRange = (range: Range): boolean => {
+  const trimmed = range.cloneRange();
+  let changed = false;
+  const endMarker = markerAtBoundary(range.endContainer, range.endOffset, 'end');
+  if (endMarker && !endMarker.contains(range.startContainer)) {
+    trimmed.setEndBefore(endMarker);
+    changed = true;
+  }
+  const startMarker = markerAtBoundary(range.startContainer, range.startOffset, 'start');
+  if (startMarker && !startMarker.contains(range.endContainer)) {
+    trimmed.setStartAfter(startMarker);
+    changed = true;
+  }
+  if (!changed || trimmed.collapsed || !trimmed.toString().trim()) return false;
+  range.setStart(trimmed.startContainer, trimmed.startOffset);
+  range.setEnd(trimmed.endContainer, trimmed.endOffset);
+  return true;
+};
+
 // --- Android hyphenation selection-bounds bug (issue #1553) -----------------
 //
 // Blink's `LayoutSelection::ComputePaintingSelectionStateForCursor` compares
@@ -883,7 +1015,11 @@ export const rangeFromAnchorToPoint = (
 ): Range | null => {
   let pointNode: Node | null = null;
   let pointOffset = 0;
-  if (doc.caretPositionFromPoint) {
+  const pdfCaret = getPdfCaretPosition(doc, x, y);
+  if (pdfCaret) {
+    pointNode = pdfCaret.node;
+    pointOffset = pdfCaret.offset;
+  } else if (doc.caretPositionFromPoint) {
     const pos = doc.caretPositionFromPoint(x, y);
     if (pos) {
       pointNode = pos.offsetNode;

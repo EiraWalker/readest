@@ -1,5 +1,9 @@
+// @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SystemSettings } from '@/types/settings';
+
+let panelSettings: Partial<SystemSettings> = {};
 
 /**
  * #6360: Nearby BookDrop is on by default and binds a LAN listener, yet it sat
@@ -22,7 +26,7 @@ vi.mock('@/hooks/useQuotaStats', () => ({
 }));
 vi.mock('@/store/settingsStore', () => ({
   useSettingsStore: () => ({
-    settings: {},
+    settings: panelSettings,
     requestedSubPage: null,
     setRequestedSubPage: vi.fn(),
   }),
@@ -37,12 +41,14 @@ vi.mock('@/app/opds/components/CatalogManager', () => ({ CatalogManager: () => n
 import IntegrationsPanel from '@/components/settings/IntegrationsPanel';
 import { useLocalSendStore } from '@/store/localsendStore';
 import { isLocalSendEnabled, setLocalSendEnabled } from '@/services/localsend/devicePrefs';
+import { recordFlow } from '@/services/sync/dataFlow/log';
 import { eventDispatcher } from '@/utils/event';
 
 const bookDropSection = () =>
   document.querySelector('[data-setting-id="settings.integrations.localsend"]') as HTMLElement;
 
 beforeEach(() => {
+  panelSettings = {};
   localStorage.clear();
   useLocalSendStore.setState({ status: null });
 });
@@ -50,6 +56,32 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+it('removes official cloud and email integrations in the private S3 build', () => {
+  vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', 'true');
+  render(<IntegrationsPanel />);
+  expect(screen.queryByText('Readest Cloud')).toBeNull();
+  expect(screen.queryByText('Send to Readest')).toBeNull();
+  expect(screen.getByText('S3 Storage')).toBeTruthy();
+  expect(screen.getByText('Manage Sync')).toBeTruthy();
+  expect(screen.getByText('Nearby BookDrop')).toBeTruthy();
+});
+
+it('can re-enable a configured S3 connection backed by a native credential reference', () => {
+  vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', 'true');
+  panelSettings = {
+    s3: {
+      enabled: false,
+      endpoint: 'https://s3.example.com',
+      bucket: 'books',
+      credentialRef: 'local-reference',
+    },
+  };
+  render(<IntegrationsPanel />);
+  expect(screen.getByLabelText<HTMLInputElement>('Sync with S3').disabled).toBe(false);
+  expect(screen.getByText('Configured')).toBeTruthy();
 });
 
 describe('IntegrationsPanel Nearby BookDrop section', () => {
@@ -92,5 +124,37 @@ describe('IntegrationsPanel Nearby BookDrop section', () => {
     return vi.waitFor(() =>
       expect(screen.getByLabelText<HTMLInputElement>('Enable Nearby BookDrop').checked).toBe(false),
     );
+  });
+});
+
+describe('IntegrationsPanel Data Flow icon', () => {
+  const heading = () => screen.getByRole('heading', { name: 'Integrations' }).parentElement!;
+
+  it('sits in the header as a quiet info icon when nothing is wrong', () => {
+    render(<IntegrationsPanel />);
+
+    const icon = within(heading()).getByRole('button', { name: 'Data Flow' });
+    expect(icon.textContent).toBe('');
+    expect(screen.queryByText('Reading Data')).toBeNull();
+  });
+
+  it('turns into a count of what needs attention', () => {
+    recordFlow({ connector: 'localsend', direction: 'push', kind: 'books', error: 'Reset' });
+    render(<IntegrationsPanel />);
+
+    const icon = within(heading()).getByRole('button', {
+      name: 'Data Flow: Needs attention: 1',
+    });
+    expect(icon.textContent).toBe('1');
+  });
+
+  it('opens the Data Flow page', () => {
+    render(<IntegrationsPanel />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Data Flow' }));
+
+    expect(
+      screen.getByText('See where your reading data comes from and where it goes'),
+    ).toBeTruthy();
   });
 });

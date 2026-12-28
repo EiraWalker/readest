@@ -13,6 +13,14 @@ import {
 } from '@/services/sync/cloudSyncProvider';
 import { isSyncCategoryEnabled } from '@/services/sync/syncCategories';
 import { runFileBookDownload, runFileBookUpload } from '@/services/sync/file/runLibrarySync';
+import { recordFlow } from '@/services/sync/dataFlow/log';
+import { getPrivateS3Identity, isPrivateS3Mode } from '@/services/sync/privateS3';
+import { resolveS3Credentials } from '@/services/sync/providers/s3/credentials';
+import {
+  captureBookFileSync,
+  clearBookFileSync,
+  confirmBookFileSync,
+} from '@/services/sync/file/bookFileSync';
 
 /**
  * One throttle runs per in-flight transfer, and every emit re-renders the
@@ -29,6 +37,8 @@ interface BookDownloadOptions {
   // hundreds.
   silent?: boolean;
 }
+
+const CLOUD_DOWNLOAD = { connector: 'readest-cloud', direction: 'pull', kind: 'books' } as const;
 
 /**
  * Explicit per-book Upload/Download routing (#5062) — cloud sync providers are
@@ -61,11 +71,11 @@ export const useBookTransferActions = (
    * event that re-armed the throttle would strand the cover behind a stale
    * overlay with its action button gone, permanently.
    */
-  const trackProgress = (bookHash: string) => {
+  const trackProgress = (bookHash: string, maxPercent?: number) => {
     let settled = false;
     const throttle = createProgressThrottle((progress: ProgressPayload) => {
       setBooksTransferProgress((prev) => {
-        const next = toProgressPercent(progress);
+        const next = Math.min(toProgressPercent(progress), maxPercent ?? Infinity);
         if (prev[bookHash] === next) return prev;
         return { ...prev, [bookHash]: next };
       });
@@ -91,6 +101,27 @@ export const useBookTransferActions = (
   const handleBookUpload = useCallback(
     async (book: Book, _syncBooks = true) => {
       const settingsNow = useSettingsStore.getState().settings;
+      if (isPrivateS3Mode()) {
+        let configured = !!(
+          getPrivateS3Identity(settingsNow) &&
+          settingsNow.s3.region?.trim() &&
+          settingsNow.s3.credentialRef
+        );
+        if (configured) {
+          try {
+            await resolveS3Credentials(settingsNow.s3);
+          } catch {
+            configured = false;
+          }
+        }
+        if (!configured) {
+          const settingsStore = useSettingsStore.getState();
+          settingsStore.setRequestedPanel('Integrations');
+          settingsStore.setRequestedSubPage(null);
+          settingsStore.setSettingsDialogOpen(true);
+          return false;
+        }
+      }
       const backends = getActiveFileSyncBackends(settingsNow);
       const readest = isReadestCloudEnabled(settingsNow);
       // Peers list a Readest Cloud file only through its `books` row, which is
@@ -99,7 +130,21 @@ export const useBookTransferActions = (
 
       // An explicit Upload must reach EVERY destination the user selected
       // (#5062), not just the first one.
-      const pushed = backends.length > 0 ? await runFileBookUpload(envConfig, book) : false;
+      // Sending every byte does not prove the server accepted the upload.
+      const tracker = backends.length > 0 ? trackProgress(book.hash, 99) : null;
+      let pushed: Awaited<ReturnType<typeof runFileBookUpload>> = false;
+      try {
+        if (tracker) {
+          if (isPrivateS3Mode()) await clearBookFileSync(envConfig, book);
+          const confirmation = isPrivateS3Mode()
+            ? await captureBookFileSync(envConfig, book)
+            : null;
+          pushed = await runFileBookUpload(envConfig, book, tracker.onProgress);
+          if (pushed && confirmation) await confirmBookFileSync(envConfig, book, confirmation);
+        }
+      } finally {
+        tracker?.done();
+      }
       // Readest Cloud uploads go through the transfer queue (resumable, with its
       // own progress panel), so it reports "queued", not "uploaded".
       const queued = readest && !booksSyncOff ? !!transferManager.queueUpload(book, 1) : false;
@@ -116,7 +161,10 @@ export const useBookTransferActions = (
         eventDispatcher.dispatch('toast', {
           type: 'info',
           timeout: 2000,
-          message: _('Book uploaded: {{title}}', { title: book.title }),
+          message:
+            pushed === 'remote-matches'
+              ? _('Already synced: {{title}}', { title: book.title })
+              : _('Book uploaded: {{title}}', { title: book.title }),
         });
         return true;
       }
@@ -188,10 +236,12 @@ export const useBookTransferActions = (
         }
       }
 
+      if (!readest) return false;
       if (redownload || !queued) {
         const tracker = trackProgress(book.hash);
         try {
           await appService?.downloadBook(book, false, redownload, tracker.onProgress);
+          recordFlow({ ...CLOUD_DOWNLOAD, bookTitle: book.title });
           tracker.done();
           await updateBook(envConfig, book);
           if (!silent) {
@@ -204,7 +254,12 @@ export const useBookTransferActions = (
             });
           }
           return true;
-        } catch {
+        } catch (error) {
+          recordFlow({
+            ...CLOUD_DOWNLOAD,
+            bookTitle: book.title,
+            error: error instanceof Error ? error.message : String(error),
+          });
           tracker.done();
           if (!silent) {
             eventDispatcher.dispatch('toast', {

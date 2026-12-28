@@ -1,5 +1,6 @@
+// @vitest-environment happy-dom
 import { journalBookshelfOperation } from '@/services/bookshelves/journal';
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
   BACKUP_SETTINGS_BLACKLIST,
   BACKUP_SETTINGS_CREDENTIAL_FIELDS,
@@ -21,6 +22,7 @@ import { SystemSettings } from '@/types/settings';
 
 /** Read an arbitrary (possibly stripped) field as a plain record. */
 const rec = (value: unknown): Record<string, unknown> => value as Record<string, unknown>;
+afterEach(() => vi.unstubAllEnvs());
 
 function makeSettings(overrides: Partial<SystemSettings> = {}): SystemSettings {
   return {
@@ -39,6 +41,7 @@ function makeSettings(overrides: Partial<SystemSettings> = {}): SystemSettings {
     librarySortBy: 'title',
     libraryColumns: 4,
     replicaDeviceId: 'device-uuid-aaa',
+    deviceAnchor: 'device-anchor-aaa',
     lastSyncedAtBooks: 1234,
     lastSyncedAtConfigs: 1235,
     lastSyncedAtNotes: 1236,
@@ -162,9 +165,19 @@ describe('sanitizeSettingsForBackup - blacklist', () => {
     expect(out['savedBookCoverForLockScreenPath']).toBeUndefined();
   });
 
+  it('strips the per-device Obsidian vault settings', () => {
+    const out = rec(
+      sanitizeSettingsForBackup(
+        makeSettings({ obsidian: { enabled: true, folder: '/Users/me/Vault/Readest' } }),
+      ),
+    );
+    expect(out['obsidian']).toBeUndefined();
+  });
+
   it('strips per-device identity fields', () => {
     const out = rec(sanitizeSettingsForBackup(makeSettings()));
     expect(out['replicaDeviceId']).toBeUndefined();
+    expect(out['deviceAnchor']).toBeUndefined();
     expect(rec(out['kosync'])['deviceId']).toBeUndefined();
     expect(rec(out['googleDrive'])['deviceId']).toBeUndefined();
     // Non-identity Drive settings still travel with the backup.
@@ -244,6 +257,26 @@ describe('sanitizeSettingsForBackup - blacklist', () => {
 });
 
 describe('sanitizeSettingsForBackup - credentials', () => {
+  it('exports S3 keys only when credentials are included, without a device reference', () => {
+    const settings = makeSettings({
+      s3: {
+        enabled: true,
+        endpoint: 'https://s3.example.com',
+        bucket: 'readest',
+        accessKeyId: 'local-only-access',
+        secretAccessKey: 'local-only-secret',
+        credentialRef: 'readest-private-s3:local-reference',
+      },
+    });
+    const out = sanitizeSettingsForBackup(settings, { includeCredentials: true });
+    expect(out.s3.accessKeyId).toBe('local-only-access');
+    expect(out.s3.secretAccessKey).toBe('local-only-secret');
+    expect(out.s3.credentialRef).toBeUndefined();
+    expect(sanitizeSettingsForBackup(settings).s3.accessKeyId).toBeUndefined();
+    expect(sanitizeSettingsForBackup(settings).s3.secretAccessKey).toBeUndefined();
+    expect(out.s3.bucket).toBe('readest');
+  });
+
   it('strips credentials by default', () => {
     const out = sanitizeSettingsForBackup(makeSettings());
     expect(rec(out.kosync)['username']).toBeUndefined();
@@ -262,6 +295,22 @@ describe('sanitizeSettingsForBackup - credentials', () => {
     expect(out.customTranslators![0]!.baseUrl).toBe('https://api.example.com/v1');
     expect(out.customTTSServices![0]!.apiKey).toBeUndefined();
     expect(out.customTTSServices![0]!.baseUrl).toBe('https://tts.example.com/v1');
+  });
+
+  it('strips Grimmory custom headers, which can hold access secrets', () => {
+    const settings = makeSettings();
+    const out = sanitizeSettingsForBackup({
+      ...settings,
+      grimmory: {
+        ...settings.grimmory,
+        serverUrl: 'https://grimmory.example',
+        password: 'gpass',
+        customHeaders: { 'CF-Access-Client-Secret': 'secret' },
+      },
+    });
+    expect(rec(out.grimmory)['password']).toBeUndefined();
+    expect(rec(out.grimmory)['customHeaders']).toBeUndefined();
+    expect(out.grimmory.serverUrl).toBe('https://grimmory.example');
   });
 
   it('keeps non-credential OPDS catalog fields when stripping credentials', () => {
@@ -297,6 +346,37 @@ describe('sanitizeSettingsForBackup - credentials', () => {
 });
 
 describe('mergeRestoredSettings', () => {
+  it('keeps a bound private S3 space and native credential reference when restoring settings', () => {
+    vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', 'true');
+    const current = makeSettings({
+      s3: {
+        enabled: false,
+        endpoint: 'https://s3.original.example.com',
+        region: 'north',
+        bucket: 'original-library',
+        credentialRef: 'local-reference',
+      },
+    });
+    const backup = makeSettings({
+      s3: {
+        enabled: true,
+        endpoint: 'https://s3.other.example.com',
+        region: 'south',
+        bucket: 'different-library',
+        credentialRef: 'foreign-reference',
+        accessKeyId: 'FOREIGN_ACCESS',
+        secretAccessKey: 'FOREIGN_SECRET',
+      },
+    });
+    const restored = mergeRestoredSettings(current, backup);
+    expect(restored.s3.endpoint).toBe(current.s3.endpoint);
+    expect(restored.s3.region).toBe('north');
+    expect(restored.s3.bucket).toBe('original-library');
+    expect(restored.s3.credentialRef).toBe('local-reference');
+    expect(restored.s3.accessKeyId).toBeUndefined();
+    expect(restored.s3.secretAccessKey).toBeUndefined();
+  });
+
   it('overrides current scalar values with the backup snapshot', () => {
     const current = makeSettings({ libraryViewMode: 'list', libraryColumns: 2 });
     const backup = sanitizeSettingsForBackup(makeSettings({ libraryViewMode: 'grid' }));

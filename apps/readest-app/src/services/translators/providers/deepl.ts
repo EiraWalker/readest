@@ -1,10 +1,11 @@
 import { getAPIBaseUrl } from '@/services/environment';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 import { stubTranslation as _ } from '@/utils/misc';
 import { ErrorCodes, TranslationProvider } from '../types';
 import { UserPlan } from '@/types/quota';
 import { getSubscriptionPlan, getTranslationQuota } from '@/utils/access';
 import { normalizeToShortLang } from '@/utils/lang';
-import { saveDailyUsage } from '../utils';
+import { saveDailyUsage } from '../dailyUsage';
 
 const DEEPL_API_ENDPOINT = getAPIBaseUrl() + '/deepl/translate';
 
@@ -46,6 +47,7 @@ export const deeplProvider: TranslationProvider = {
     token?: string | null,
     useCache: boolean = false,
   ): Promise<string[]> => {
+    if (isPrivateS3Mode()) throw new Error('Official translation service is unavailable');
     const authRequired = deeplProvider.authRequired;
 
     const headers: Record<string, string> = {
