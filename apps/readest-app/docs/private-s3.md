@@ -12,12 +12,18 @@ and provider behavior.
 
 The fork's **Release Readest Private** GitHub Actions workflow uses the
 upstream release build steps for the Windows x86_64 NSIS installer and portable
-ZIP, and the Android ARM64 APK. Branch builds upload Actions artifacts.
-A published `v…-private-s3.…` GitHub Release receives assets in this fork.
-A branch APK uses a temporary test certificate. A release APK requires the
-fork's `PRIVATE_S3_ANDROID_KEY_ALIAS`, `PRIVATE_S3_ANDROID_KEY_PASSWORD`, and
-`PRIVATE_S3_ANDROID_KEY_BASE64`. Use the existing release certificate to
-upgrade a previously installed private APK in place.
+ZIP, and the Android ARM64 APK. Successful builds triggered by a push to
+`main` publish a fork Release tagged `v…-private-s3.main.<run-id>`, with the
+tag pointing to the built commit. Other branch builds upload Actions artifacts.
+Publishing an existing `v…-private-s3.…` Release manually also builds its assets.
+
+The main workflow includes the Android APK in the Release when all three fork
+signing secrets are configured: `PRIVATE_S3_ANDROID_KEY_ALIAS`,
+`PRIVATE_S3_ANDROID_KEY_PASSWORD`, and `PRIVATE_S3_ANDROID_KEY_BASE64`. Use the
+existing release certificate to upgrade a previously installed private APK in
+place. Without these secrets, main still publishes Windows downloads and keeps
+the test-signed Android APK in Actions artifacts. Manual Releases require the
+Android signing secrets.
 
 On Windows the application identifier is **com.readest.private-s3**, the URL
 scheme is **readest-private**, and the library lives in **ReadestPrivate**
