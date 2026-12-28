@@ -645,7 +645,7 @@ describe('publishSettingsIfChanged', () => {
       expect(patch.s3?.secretAccessKey).toBeUndefined();
     });
 
-    test('keeps S3 credentials local even when other credential sync is ON', async () => {
+    test('preserves the standard build’s opted-in S3 credential fields', async () => {
       await setCredentials(true);
       isUnlocked = true;
       await publishSettingsIfChanged(
@@ -662,8 +662,8 @@ describe('publishSettingsIfChanged', () => {
       expect(publishMock).toHaveBeenCalledTimes(1);
       const patch = publishMock.mock.calls[0]![1].patch as Partial<SystemSettings>;
       expect(patch.s3?.endpoint).toBe('https://acc.r2.cloudflarestorage.com');
-      expect(patch.s3?.accessKeyId).toBeUndefined();
-      expect(patch.s3?.secretAccessKey).toBeUndefined();
+      expect(patch.s3?.accessKeyId).toBe('AKIA');
+      expect(patch.s3?.secretAccessKey).toBe('shh');
     });
 
     test('skipping all of the only-credential changes is a clean no-op (no empty publish)', async () => {

@@ -87,6 +87,15 @@ jobs:
         with:
           key: ${{ matrix.config.os }}-${{ matrix.config.release }}-${{ matrix.config.arch }}-cargo
 
+      - name: initialize Android project
+        if: matrix.config.release == 'android'
+        working-directory: apps/readest-app
+        run: |
+          rm -rf src-tauri/gen/android
+          pnpm tauri android init
+          pnpm tauri icon ../../data/icons/readest-book.png
+          git restore --worktree -- src-tauri/gen/android src-tauri/icons
+
       - name: configure Android signing
         if: matrix.config.release == 'android'
         env:
@@ -122,7 +131,7 @@ jobs:
           pnpm tauri android build -t aarch64 --apk \
             --config src-tauri/tauri.private-s3.conf.json \
             --config src-tauri/tauri.private-s3.android.conf.json
-          apk=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*.apk' -print)
+          apk=src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
           test -f "$apk"
           mkdir -p ../../dist-private
           version=$(node -p 'require("./package.json").version')

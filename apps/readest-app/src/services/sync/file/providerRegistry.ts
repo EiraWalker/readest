@@ -19,6 +19,7 @@ import { checkConnection as checkWebDAVConnection } from '@/services/sync/provid
 import { buildGoogleDriveProvider } from '@/services/sync/providers/gdrive/buildGoogleDriveProvider';
 import { buildOneDriveProvider } from '@/services/sync/providers/onedrive/buildOneDriveProvider';
 import { buildICloudProvider } from '@/services/sync/providers/icloud/buildICloudProvider';
+import { isPrivateS3Mode } from '../privateS3';
 import { createS3Provider } from '@/services/sync/providers/s3/S3Provider';
 
 export type FileSyncBackendKind = 'webdav' | 'gdrive' | 's3' | 'onedrive' | 'icloud';
@@ -126,7 +127,11 @@ const getFileSyncProvider = async (
         : null
       : kind === 's3'
         ? settings.s3
-          ? createS3Provider(settings.s3)
+          ? createS3Provider(
+              isPrivateS3Mode()
+                ? { ...settings.s3, accessKeyId: undefined, secretAccessKey: undefined }
+                : settings.s3,
+            )
           : null
         : kind === 'onedrive'
           ? await buildOneDriveProvider()

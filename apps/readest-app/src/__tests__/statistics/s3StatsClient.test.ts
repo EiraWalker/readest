@@ -344,6 +344,28 @@ describe('S3 statistics synchronization', () => {
     expect(longer.statPages?.[0]).toMatchObject({ duration: 12, ext: { source: 'longer' } });
   });
 
+  it('applies a deletion on another device without resurrecting late pre-deletion events', async () => {
+    const provider = new MemoryProvider();
+    const reader = new S3StatsClient(provider, 'personal', 'reader');
+    const author = new S3StatsClient(provider, 'personal', 'author');
+    const offline = new S3StatsClient(provider, 'personal', 'offline');
+    const receiver = await db();
+    const metadata = { book_hash: 'book', title: 'Book', authors: 'Author' };
+    const page = { book_hash: 'book', page: 1, start_time: 100, duration: 9, total_pages: 20 };
+
+    await author.pushChanges({ statBooks: [metadata], statPages: [page] });
+    await pullStats(receiver, reader);
+    expect(await receiver.getBookEvents('book')).toHaveLength(1);
+
+    await author.pushChanges({
+      statBooks: [{ ...metadata, deleted_at: new Date(200_000).toISOString() }],
+    });
+    await author.pushChanges({ statBooks: [metadata], statPages: [{ ...page, start_time: 300 }] });
+    await offline.pushChanges({ statBooks: [metadata], statPages: [{ ...page, start_time: 150 }] });
+    await pullStats(receiver, reader);
+    expect(await receiver.getBookEvents('book')).toMatchObject([{ startTime: 300 }]);
+  });
+
   it('rejects an empty existing snapshot without overwriting it or advancing the push cursor', async () => {
     const provider = new MemoryProvider();
     const writer = new S3StatsClient(provider, 'personal', 'writer');

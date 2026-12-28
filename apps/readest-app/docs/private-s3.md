@@ -10,54 +10,56 @@ and provider behavior.
 
 ## Build and run
 
-From the monorepo, with the existing dependencies and Windows toolchain installed:
+The fork's **Release Readest Private** GitHub Actions workflow uses the
+upstream release build steps for the Windows x86_64 NSIS installer and portable
+executable, and the Android ARM64 APK. Branch builds upload Actions artifacts.
+A published `v…-private-s3.…` GitHub Release receives assets in this fork.
+A branch APK uses a temporary test certificate. A release APK requires the
+fork's `PRIVATE_S3_ANDROID_KEY_ALIAS`, `PRIVATE_S3_ANDROID_KEY_PASSWORD`, and
+`PRIVATE_S3_ANDROID_KEY_BASE64`. Use the existing release certificate to
+upgrade a previously installed private APK in place.
 
-```powershell
-pnpm --filter @readest/readest-app tauri:build:private-s3
-```
-
-The private Tauri overlay uses the product name **Readest Private**, the application
-identifier **com.readest.private-s3**, and the **readest-private** URL scheme. Copy
-the resulting executable into a new installation directory before launching it.
-Its configuration and library are created in the adjacent **ReadestPrivate**
-directory. Do not copy an existing library into this directory.
-
-For daily use, run the supplied **Start Readest Private.cmd** beside the executable.
-It sets `WEBVIEW2_USER_DATA_FOLDER` to the adjacent **WebView2** directory before
-starting the app. The identifier separates this build from the ordinary app;
-the launcher gives each installation copy its own WebView profile. An equivalent
-launcher in the installation directory is:
-
-```bat
-@echo off
-setlocal
-set "WEBVIEW2_USER_DATA_FOLDER=%~dp0WebView2"
-start "" /D "%~dp0" "%~dp0readest-private.exe"
-endlocal
-```
-
-With the Android SDK, NDK and Java toolchain installed, build the ARM64 APK with:
-
-```powershell
-pnpm --filter @readest/readest-app tauri:android:private-s3
-```
+On Windows the application identifier is **com.readest.private-s3**, the URL
+scheme is **readest-private**, and the library lives in **ReadestPrivate**
+adjacent to the executable. To upgrade a portable installation, back up the
+installation and library first, then replace only the executable. Keep the
+installation path, WebView2 profile and OS account so settings and saved
+credentials stay accessible. For an independent portable library, put the
+executable in a separate directory. To isolate its WebView2 storage, use the
+same launcher convention as v0.12.17, setting `WEBVIEW2_USER_DATA_FOLDER` to
+that installation's adjacent **WebView2** directory before launching.
 
 The Android package is **com.bilingify.readest.private**. It stores the library
-in its application sandbox and can coexist with the normal Android app.
+in its application sandbox alongside the ordinary app's independent sandbox.
+Install releases from [the fork's GitHub Releases](https://github.com/EiraWalker/readest/releases).
+
+To reproduce the Windows build with the official toolchain and project setup,
+run this from `apps/readest-app`:
+
+```powershell
+pnpm tauri build --target x86_64-pc-windows-msvc --config src-tauri/tauri.private-s3.conf.json --bundles nsis
+```
+
+For Android, follow the workflow's Android setup and enable the private
+application ID before building:
+
+```powershell
+$env:NEXT_PUBLIC_PRIVATE_S3 = 'true'
+pnpm tauri android build -t aarch64 --apk --config src-tauri/tauri.private-s3.conf.json --config src-tauri/tauri.private-s3.android.conf.json
+```
 
 In Settings → Integrations → S3, configure the private bucket. Qiniu's North China
 region uses **cn-north-1** and **https://s3.cn-north-1.qiniucs.com**. Use the actual
 S3 bucket name shown by the provider. Credentials are entered separately on each
 device and stored in Windows Credential Manager or Android's native secure store;
-only a device-local reference is written to configuration. Settings replicas and
-default backups exclude these credentials.
+only a device-local reference is written to configuration. Settings replicas
+and new backups always exclude both keys and the reference, including when
+the user elects to back up other account credentials.
 
-To move the connection and keys through Backup & Restore, select **Include
-account credentials** when creating the backup. This writes AK/SK into the
-unencrypted backup ZIP. Restoring into a fresh library, or the same configured
-space, creates a new local secure-store entry and refreshes the open windows.
-A library already bound to a different endpoint, bucket or region keeps its
-connection and keys. Device-local credential references are never exported.
+Legacy backups created with credentials can still be restored into a fresh
+library or the same configured space. Restore imports the S3 keys into a new
+local secure-store entry. An existing library bound to a different space keeps
+its connection and keys.
 
 The first connection binds the library to that endpoint and bucket. To rotate
 credentials, disconnect and reconnect the same space with the replacement keys.
@@ -96,9 +98,16 @@ inbox entry points. Local and independently configured providers remain availabl
 - When Windows WebView2 provides Web Locks, windows sharing a profile serialize
   replica, salt, and statistics writes by space and device. This does not change
   the existing file-sync engine's concurrent-write limits.
-- Resource bundles retain the existing file-first, manifest-last transfer and
-  integrity checks. Reading statistics retain their independent event identity
-  and longer-duration merge rules.
+- Dictionary and texture bundles retain the existing file-first, manifest-last
+  transfer and integrity checks. Fonts upload and download through the official
+  file-sync font index. Legacy font replica rows and bundles can still be read
+  where the official index has no entry. An activated legacy font is eligible
+  for upload to the new index on the normal font sync pass. v0.12.17 can still
+  see its legacy font objects. It cannot read fonts first published in the new
+  index.
+- Reading statistics retain their independent event identity and longer-duration
+  merge rules. The same cumulative per-device objects carry deletions through
+  the new statistics controls.
 - Only the fields already covered by optional credential encryption are encrypted.
   Books and notes do not gain a new whole-library encryption layer or passphrase.
 - Encrypted replica values are stored separately from mutable metadata. Forgetting

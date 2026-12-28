@@ -150,6 +150,6 @@ export const forgetCloudProviderConnection = async (
     kind,
   );
   // Only after the save succeeded, so a failed save leaves the cloud as is.
-  if (!isPrivateS3Mode()) await publishConnectionForget(kind);
+  if (kind !== 's3' || !isPrivateS3Mode()) await publishConnectionForget(kind);
   return next;
 };
