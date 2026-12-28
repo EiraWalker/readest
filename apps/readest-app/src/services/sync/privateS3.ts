@@ -6,7 +6,7 @@ export const isPrivateS3Mode = (): boolean => process.env['NEXT_PUBLIC_PRIVATE_S
 /** The same endpoint and bucket identify one space without an account or bootstrap race. */
 export const getPrivateS3Identity = (settings?: SystemSettings): string | null => {
   const config = settings?.s3;
-  if (!isPrivateS3Mode() || !config?.enabled || !config.bucket.trim()) return null;
+  if (!isPrivateS3Mode() || !config?.enabled || !config.bucket?.trim()) return null;
   try {
     const endpoint = new URL(config.endpoint);
     if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password) return null;

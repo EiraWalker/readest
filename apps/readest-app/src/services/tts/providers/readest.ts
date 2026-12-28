@@ -124,6 +124,7 @@ export const fetchReadestVoicePreview = async (
   req: { text: string; voice: string; lang: string },
   signal: AbortSignal,
 ): Promise<ArrayBuffer> => {
+  if (isPrivateS3Mode()) throw new Error('Official voice service is unavailable');
   previewClientId ??= crypto.randomUUID();
   const res = await fetchWithAuth(`${getReadestVoiceAPIBaseUrl()}/tts/readest/stream`, {
     method: 'POST',

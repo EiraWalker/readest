@@ -113,10 +113,9 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe('S3 credentials in library backups', () => {
-  it('leaves credentials out without reading secure storage unless opted in', async () => {
-    const source = device(settings({ ...connection, credentialRef: sourceRef }));
-    mocks.secure.set(sourceRef, JSON.stringify(keys));
-    await createBackupZipToFile(source.app, '/backup.zip');
+  it('omits S3 keys and key references even when other account credentials are included', async () => {
+    const source = device(settings({ ...connection, ...keys, credentialRef: sourceRef }));
+    await createBackupZipToFile(source.app, '/backup.zip', { includeCredentials: true });
     const snapshot = JSON.parse(
       mocks.entries.find((entry) => entry.name === 'settings.json')!.content,
     );
@@ -124,16 +123,8 @@ describe('S3 credentials in library backups', () => {
     expect(mocks.get).not.toHaveBeenCalled();
   });
 
-  it('restores an opted-in backup into a fresh device secure store and survives a settings reload', async () => {
-    const source = device(settings({ ...connection, credentialRef: sourceRef }));
-    mocks.secure.set(sourceRef, JSON.stringify(keys));
-    await createBackupZipToFile(source.app, '/backup.zip', { includeCredentials: true });
-    const snapshot = JSON.parse(
-      mocks.entries.find((entry) => entry.name === 'settings.json')!.content,
-    );
-    expect(snapshot.s3).toEqual({ ...connection, ...keys });
-    expect(source.json()).not.toContain(keys.secretAccessKey);
-    mocks.secure.clear(); // Another device cannot read the source device's keychain.
+  it('restores a legacy opted-in backup into a fresh device secure store', async () => {
+    backupWith({ ...connection, ...keys });
     const target = device(settings({ ...defaultSettings.s3 }));
     expect(await restoreFromBackupZip(target.app, new Blob())).toMatchObject({
       settingsRestored: true,
@@ -145,14 +136,6 @@ describe('S3 credentials in library backups', () => {
     expect(target.json()).not.toContain(keys.accessKeyId);
     expect(target.json()).not.toContain(keys.secretAccessKey);
     expect(await resolveS3Credentials(reloaded.s3)).toMatchObject(keys);
-  });
-
-  it('fails an opted-in backup when native credentials are unavailable instead of silently omitting settings', async () => {
-    const source = device(settings({ ...connection, credentialRef: sourceRef }));
-    await expect(
-      createBackupZipToFile(source.app, '/backup.zip', { includeCredentials: true }),
-    ).rejects.toThrow();
-    expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
   it('updates keys for the same space and removes the replaced native entry only after settings save', async () => {

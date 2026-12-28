@@ -24,7 +24,8 @@ export const getPrivateS3Runtime = async (
   if (!spaceId || !deviceId) throw new Error('Private S3 sync is not configured');
   const key = JSON.stringify([spaceId, deviceId, settings.s3.region, settings.s3.credentialRef]);
   if (cached?.key === key) return cached.runtime;
-  const provider = createS3Provider(settings.s3);
+  const { endpoint, bucket, region, credentialRef } = settings.s3;
+  const provider = createS3Provider({ endpoint, bucket, region, credentialRef });
   const runtime = {
     provider,
     spaceId,

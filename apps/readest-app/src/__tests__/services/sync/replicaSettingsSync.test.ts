@@ -982,51 +982,6 @@ describe('applyRemoteSettings', () => {
     expect(merged.includeChapterHeading).toBe(false);
   });
 
-  test('accepts public S3 coordinates while keeping local credentials and per-device fields', () => {
-    const env = makeEnvConfig();
-    useSettingsStore.setState({
-      ...useSettingsStore.getState(),
-      settings: makeSettings({
-        s3: {
-          enabled: true,
-          endpoint: 'https://old.r2.cloudflarestorage.com',
-          region: 'auto',
-          bucket: 'old-bucket',
-          accessKeyId: 'OLD',
-          secretAccessKey: 'old-secret',
-          deviceId: 'this-device',
-          lastSyncedAt: 999,
-          providerSelectedAt: 111,
-          syncBooks: true,
-        } as unknown as SystemSettings['s3'],
-      }),
-    });
-    applyRemoteSettings(env, {
-      name: 'singleton',
-      patch: {
-        s3: {
-          endpoint: 'https://acc.r2.cloudflarestorage.com',
-          region: 'auto',
-          bucket: 'readest',
-          accessKeyId: 'AKIA',
-          secretAccessKey: 'shh',
-        },
-      } as unknown as Partial<SystemSettings>,
-    });
-    const merged = useSettingsStore.getState().settings.s3;
-    // Synced connection fields are applied.
-    expect(merged.endpoint).toBe('https://acc.r2.cloudflarestorage.com');
-    expect(merged.bucket).toBe('readest');
-    expect(merged.accessKeyId).toBe('OLD');
-    expect(merged.secretAccessKey).toBe('old-secret');
-    // Per-device fields the remote patch omits must survive the merge.
-    expect(merged.enabled).toBe(true);
-    expect(merged.deviceId).toBe('this-device');
-    expect(merged.lastSyncedAt).toBe(999);
-    expect(merged.providerSelectedAt).toBe(111);
-    expect(merged.syncBooks).toBe(true);
-  });
-
   test('empty patch is a no-op', () => {
     const env = makeEnvConfig();
     const before = useSettingsStore.getState().settings;

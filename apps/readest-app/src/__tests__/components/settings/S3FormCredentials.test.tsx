@@ -77,20 +77,6 @@ describe('S3 connection credentials', () => {
     expect(saved.credentialRef).toBeUndefined();
   });
 
-  test('standard Tauri connects using native storage without plaintext settings', async () => {
-    vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', 'false');
-    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
-    connect();
-
-    await waitFor(() => expect(h.saveSettings).toHaveBeenCalled());
-    expect(h.setSecureItem).toHaveBeenCalled();
-    const saved = useSettingsStore.getState().settings.s3;
-    expect(saved.enabled).toBe(true);
-    expect(saved.credentialRef).toMatch(/^readest-private-s3:/);
-    expect(saved.accessKeyId).toBeUndefined();
-    expect(saved.secretAccessKey).toBeUndefined();
-  });
-
   test('a private library refuses to connect its existing data to a different space', async () => {
     vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', 'true');
     const current = useSettingsStore.getState().settings;

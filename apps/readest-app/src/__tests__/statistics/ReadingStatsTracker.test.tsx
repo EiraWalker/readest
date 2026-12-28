@@ -28,7 +28,9 @@ vi.mock('@/services/sync/privateS3Runtime', () => ({
   getPrivateS3StatsClient: mocks.getPrivateStatsClient,
 }));
 vi.mock('@/store/settingsStore', () => ({
-  useSettingsStore: { getState: () => ({ settings: { bookorbit: { enabled: false } } }) },
+  useSettingsStore: {
+    getState: () => ({ settings: { bookorbit: { enabled: false }, grimmory: { enabled: false } } }),
+  },
 }));
 vi.mock('@/store/readerProgressStore', () => ({
   useBookProgress: () => mocks.progress,

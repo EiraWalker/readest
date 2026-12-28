@@ -1,16 +1,19 @@
+# Keep the enabled workflow ID on this fork. Build steps track upstream release.yml.
 name: Release Readest Private
 
 on:
   push:
-    branches: ['release/private-s3-*']
-  pull_request:
-    branches: [main]
+    branches: [main, 'release/private-s3-*']
   workflow_dispatch:
   release:
     types: [published]
 
 permissions:
   contents: read
+
+concurrency:
+  group: private-s3-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
   build-tauri:

@@ -235,7 +235,8 @@ export class S3StatsClient implements Pick<SyncClient, 'pushChanges' | 'pullChan
           const deletion = Math.max(deletedAt(metadata), deletedAt(previous));
           books.set(metadata.book_hash, {
             ...bookRecord(latest),
-            deleted_at: deletion ? new Date(deletion).toISOString() : null,
+            deleted_at:
+              deletion === deletedAt(metadata) ? metadata.deleted_at : previous?.deleted_at,
           });
         }
         mergePages(pages, state.pages);
