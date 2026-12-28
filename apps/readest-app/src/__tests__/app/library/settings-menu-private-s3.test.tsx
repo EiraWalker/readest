@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({ push: vi.fn() }));
 vi.mock('@/hooks/useAppRouter', () => ({ useAppRouter: () => ({ push: h.push }) }));
+vi.mock('@/hooks/useUserActions', () => ({ useUserActions: () => ({ handleLogout: vi.fn() }) }));
 vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({ envConfig: {}, appService: null }) }));
 vi.mock('@/context/AuthContext', () => ({ useAuth: () => ({ user: null }) }));
 vi.mock('@/hooks/useTranslation', () => ({ useTranslation: () => (key: string) => key }));
@@ -41,5 +42,5 @@ it('opens private sync management without offering official sign in', () => {
   expect(screen.queryByText('Sign In')).toBeNull();
   expect(screen.queryByText('Upgrade to Readest Premium')).toBeNull();
   fireEvent.click(screen.getByText('Manage Sync'));
-  expect(h.push).toHaveBeenCalledWith('/user?section=sync');
+  expect(h.push).toHaveBeenCalledWith('/user?section=sync&redirect=%2F');
 });

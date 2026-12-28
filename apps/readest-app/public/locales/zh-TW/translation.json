@@ -3008,5 +3008,6 @@
   "Available title, author, chapter, location and link.": "可用的書名、作者、章節、位置和連結。",
   "Only these two placeholders are replaced. No extra instructions are added.": "僅替換這兩個標識符，不會額外加入指令。",
   "Already synced: {{title}}": "已同步：{{title}}",
-  "Transferring {{title}}": "正在傳輸 {{title}}"
+  "Transferring {{title}}": "正在傳輸 {{title}}",
+  "Invalid settings backup": "設定備份無效"
 }

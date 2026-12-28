@@ -862,19 +862,19 @@ export async function restoreFromBackupZip(
       if (restoredCredentialRef && currentSettings.s3?.credentialRef) {
         void clearS3Credentials(currentSettings.s3.credentialRef).catch(() => {});
       }
-    } catch {
+    } catch (error) {
       if (restoredCredentialRef) await clearS3Credentials(restoredCredentialRef).catch(() => {});
       if (restoresCredentials) {
         await reader.close();
         throw new Error(_('Unable to restore settings and S3 credentials'));
       }
-      // Invalid JSON may contain credentials in its parse error.
-      console.warn('Failed to restore settings from backup');
-      // Settings are the whole restore without a library: report the failure.
+      // Invalid JSON may include S3 keys in the parser's error message.
+      const restoreError = isPrivateS3Mode() ? new Error(_('Invalid settings backup')) : error;
       if (!libraryEntry) {
         await reader.close();
-        throw new Error('Invalid settings backup');
+        throw restoreError;
       }
+      console.warn('Failed to restore settings from backup:', restoreError);
     }
   }
 

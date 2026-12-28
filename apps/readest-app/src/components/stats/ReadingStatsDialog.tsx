@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MdCalendarMonth, MdChecklist, MdMenuBook } from 'react-icons/md';
 import Dialog from '@/components/Dialog';
 import { useEnv } from '@/context/EnvContext';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 import { useSyncIdentity } from '@/hooks/useSyncIdentity';
 import { useTranslation } from '@/hooks/useTranslation';
 import { StatisticsDb } from '@/services/statistics/statisticsDb';
@@ -109,14 +110,17 @@ const ReadingStatsContent: React.FC<ReadingStatsContentProps> = ({ page, onPage 
         if (syncIdentity && isSyncCategoryEnabled('stats')) {
           // Loaded here so the menus that import this dialog don't pull the
           // sync client (and its API base URL) into their module graph.
-          const [{ SyncClient }, { pullStats }, { getPrivateS3StatsClient }] = await Promise.all([
+          const [{ SyncClient }, { pullStats }] = await Promise.all([
             import('@/libs/sync'),
             import('@/services/statistics/statsSync'),
-            import('@/services/sync/privateS3Runtime'),
           ]);
-          await getPrivateS3StatsClient()
-            .then((client) => pullStats(db, client ?? new SyncClient()))
-            .catch((err) => console.warn('Failed to pull reading stats:', err));
+          const client = isPrivateS3Mode()
+            ? (await (await import('@/services/sync/privateS3Runtime')).getPrivateS3Runtime())
+                .statsClient
+            : new SyncClient();
+          await pullStats(db, client).catch((err) =>
+            console.warn('Failed to pull reading stats:', err),
+          );
           await load(db);
         }
       })

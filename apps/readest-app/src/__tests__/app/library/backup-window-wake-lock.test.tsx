@@ -71,6 +71,7 @@ const lastWakeLockRequest = () => mocks.useScreenWakeLock.mock.lastCall?.[0];
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe('BackupWindow screen wake lock (#6291)', () => {
@@ -118,6 +119,7 @@ describe('BackupWindow screen wake lock (#6291)', () => {
   });
 
   it('applies and broadcasts restored credentials before requesting a library sync', async () => {
+    vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', 'true');
     mocks.selectFiles.mockResolvedValue({ files: [{ path: '/backup.zip' }] });
     mocks.restoreFromBackupZip.mockResolvedValue({
       booksAdded: 0,
@@ -129,11 +131,13 @@ describe('BackupWindow screen wake lock (#6291)', () => {
     await act(async () => {
       setBackupDialogVisible(true);
     });
-    fireEvent.click(await screen.findByRole('button', { name: 'Restore Library' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore from Backup' }));
     await waitFor(() => expect(pullLibrary).toHaveBeenCalledWith(true));
     const restored = { s3: { credentialRef: 'readest-private-s3:restored' } };
     expect(mocks.setSettings).toHaveBeenCalledWith(restored);
-    expect(mocks.broadcastSettings).toHaveBeenCalledWith(restored);
+    expect(mocks.broadcastSettings).toHaveBeenCalledWith(restored, {
+      includeCloudSyncProviders: true,
+    });
     expect(mocks.setSettings.mock.invocationCallOrder[0]).toBeLessThan(
       pullLibrary.mock.invocationCallOrder[0]!,
     );

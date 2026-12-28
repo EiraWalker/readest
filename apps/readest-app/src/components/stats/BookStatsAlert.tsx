@@ -1,6 +1,7 @@
 import React from 'react';
 import Alert from '@/components/Alert';
 import ModalPortal from '@/components/ModalPortal';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 import { useSyncIdentity } from '@/hooks/useSyncIdentity';
 import { useTranslation } from '@/hooks/useTranslation';
 import { isSyncCategoryEnabled } from '@/services/sync/syncCategories';
@@ -34,12 +35,16 @@ const BookStatsAlert: React.FC<BookStatsAlertProps> = ({ db, action, onClose, on
     try {
       // Loaded here so the menus that import the stats dialog don't pull the
       // sync client (and its API base URL) into their module graph.
-      const [{ SyncClient }, sync, { getPrivateS3StatsClient }] = await Promise.all([
+      const [{ SyncClient }, sync] = await Promise.all([
         import('@/libs/sync'),
         import('@/services/statistics/statsSync'),
-        import('@/services/sync/privateS3Runtime'),
       ]);
-      const client = synced ? ((await getPrivateS3StatsClient()) ?? new SyncClient()) : null;
+      const client = synced
+        ? isPrivateS3Mode()
+          ? (await (await import('@/services/sync/privateS3Runtime')).getPrivateS3Runtime())
+              .statsClient
+          : new SyncClient()
+        : null;
       if (action.type === 'merge') {
         await sync.mergeBookStats(db, client, action.sources, action.target);
       } else {

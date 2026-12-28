@@ -14,6 +14,7 @@ import { useScreenWakeLock } from '@/hooks/useScreenWakeLock';
 import { restoreFromBackupZip, saveBackupFile } from '@/services/backupService';
 import { toDateKey } from '@/services/statistics/readingStats';
 import { useLibraryStore } from '@/store/libraryStore';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 import { useSettingsStore } from '@/store/settingsStore';
 import { broadcastGlobalSettings } from '@/utils/settingsSync';
 import Dialog from '@/components/Dialog';
@@ -169,10 +170,11 @@ export const BackupWindow: React.FC<BackupWindowProps> = ({ onPullLibrary }) => 
         );
 
       const newLibrary = await appService.loadLibraryBooks();
-      if (settingsRestored) {
+      if (settingsRestored && isPrivateS3Mode()) {
         const restoredSettings = await appService.loadSettings();
         setSettings(restoredSettings);
-        void broadcastGlobalSettings(restoredSettings);
+        void broadcastGlobalSettings(restoredSettings, { includeCloudSyncProviders: true });
+        window.dispatchEvent(new Event('private-s3-configured'));
       }
       const booksCount = newLibrary.reduce((sum, book) => sum + (book.deletedAt ? 0 : 1), 0);
       setLibrary(newLibrary);

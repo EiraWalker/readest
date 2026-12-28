@@ -112,6 +112,7 @@ describe('Statistics by Book: Merge', () => {
     expect(within(alert).getByText(/on this device/)).toBeTruthy();
     fireEvent.click(within(alert).getByRole('button', { name: 'Merge' }));
 
+    await waitFor(() => expect(sync.mergeBookStats).toHaveBeenCalled());
     await waitFor(() => expect(screen.getAllByText('Dune')).toHaveLength(1));
     expect(sync.mergeBookStats).toHaveBeenCalledWith(
       fake,
@@ -149,6 +150,7 @@ describe('Statistics by Book: Merge', () => {
     expect(within(alert).getByText('Merge 3 entries into “Dune”?')).toBeTruthy();
     fireEvent.click(within(alert).getByRole('button', { name: 'Merge' }));
 
+    await waitFor(() => expect(sync.mergeBookStats).toHaveBeenCalled());
     await waitFor(() => expect(screen.getAllByText('Dune')).toHaveLength(1));
     expect(sync.mergeBookStats).toHaveBeenCalledTimes(1);
     expect(sync.mergeBookStats).toHaveBeenCalledWith(

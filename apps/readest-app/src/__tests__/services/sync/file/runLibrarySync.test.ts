@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, test, expect, beforeEach, vi } from 'vitest';
+import { describe, test, expect, afterEach, beforeEach, vi } from 'vitest';
 import { useSettingsStore } from '@/store/settingsStore';
 import { setCachedUserPlan } from '@/services/sync/cloudSyncProvider';
 import { useLibraryStore } from '@/store/libraryStore';
@@ -269,13 +269,21 @@ describe('runFileBookUpload', () => {
     setCachedUserPlan('pro');
   });
 
-  test('pushes the book to every enabled backend', async () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  test.each([
+    false,
+    true,
+  ])('pushes to every enabled backend (Private S3: %s)', async (privateS3) => {
+    vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', String(privateS3));
+    if (privateS3) setCachedUserPlan('free');
     const book = makeBook('h1');
     const onProgress = vi.fn();
+    const options = { verifyContent: privateS3, onProgress };
     expect(await runFileBookUpload(envConfig, book, onProgress)).toBe('uploaded');
     expect(pushBookFile).toHaveBeenCalledTimes(2);
-    expect(pushBookFile).toHaveBeenNthCalledWith(1, book, { verifyContent: true, onProgress });
-    expect(pushBookFile).toHaveBeenNthCalledWith(2, book, { verifyContent: true, onProgress });
+    expect(pushBookFile).toHaveBeenNthCalledWith(1, book, options);
+    expect(pushBookFile).toHaveBeenNthCalledWith(2, book, options);
   });
 
   test('succeeds when at least one backend takes the book', async () => {
