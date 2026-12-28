@@ -35,6 +35,13 @@
     }
   },
   "bundle": {
-    "createUpdaterArtifacts": false
+    "createUpdaterArtifacts": false,
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": null
+      }
+    },
+    "fileAssociations": []
   }
 }

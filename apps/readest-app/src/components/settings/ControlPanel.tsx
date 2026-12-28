@@ -19,6 +19,7 @@ import { annotationToolQuickActions } from '@/app/reader/components/annotator/An
 import { applyPageTurnAttributes } from '@/app/reader/hooks/useCapturedTurn';
 import { resolveImageViewerGesture } from '@/app/reader/utils/iframeEventHandlers';
 import { isTauriAppPlatform } from '@/services/environment';
+import { isPrivateS3Mode } from '@/services/sync/privateS3';
 import { DEFAULT_SYSTEM_SETTINGS } from '@/services/constants';
 import {
   BoxedList,
@@ -102,12 +103,13 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
   const [screenWakeLock, setScreenWakeLock] = useState(settings.screenWakeLock);
   const [autohideCursor, setAutohideCursor] = useState(settings.autohideCursor);
   const [gamepadEnabled, setGamepadEnabled] = useState(settings.gamepadEnabled);
+  const canManageExplorerThumbnails = appService?.isWindowsApp && !isPrivateS3Mode();
   const [explorerThumbnails, setExplorerThumbnails] = useState(false);
   const [explorerThumbnailsBusy, setExplorerThumbnailsBusy] = useState(true);
   const [explorerThumbnailsError, setExplorerThumbnailsError] = useState(false);
 
   useEffect(() => {
-    if (!appService?.isWindowsApp) return;
+    if (!canManageExplorerThumbnails) return;
     let cancelled = false;
     invoke<boolean>('get_explorer_thumbnails_enabled')
       .then((enabled) => {
@@ -125,7 +127,7 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
     return () => {
       cancelled = true;
     };
-  }, [appService?.isWindowsApp]);
+  }, [canManageExplorerThumbnails]);
 
   const toggleExplorerThumbnails = async () => {
     setExplorerThumbnailsBusy(true);
@@ -880,7 +882,7 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
         />
       </BoxedList>
 
-      {appService?.isWindowsApp && (
+      {canManageExplorerThumbnails && (
         <div>
           <BoxedList title={_('File Explorer')}>
             <SettingsSwitchRow

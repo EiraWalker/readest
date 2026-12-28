@@ -133,6 +133,8 @@ jobs:
             --config src-tauri/tauri.private-s3.android.conf.json
           apk=src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
           test -f "$apk"
+          test "$(apkanalyzer manifest application-id "$apk")" = com.bilingify.readest.private
+          unzip -Z1 "$apk" | awk -F/ '$1 == "lib" && NF > 2 { abi[$2] = 1 } END { exit !(abi["arm64-v8a"] && length(abi) == 1) }'
           mkdir -p ../../dist-private
           version=$(node -p 'require("./package.json").version')
           cp "$apk" "../../dist-private/Readest_Private_${version}_arm64.apk"

@@ -29,6 +29,10 @@ executable in a separate directory. To isolate its WebView2 storage, use the
 bundled **Start Readest Private.cmd** as in v0.12.17. It sets
 `WEBVIEW2_USER_DATA_FOLDER` to the adjacent **WebView2** directory.
 
+The Windows installer installs for the current user. The private build leaves
+shared Windows file associations and the ordinary app's Explorer thumbnail
+handler alone.
+
 The Android package is **com.bilingify.readest.private**. It stores the library
 in its application sandbox alongside the ordinary app's independent sandbox.
 Install releases from [the fork's GitHub Releases](https://github.com/EiraWalker/readest/releases).
