@@ -147,7 +147,7 @@ jobs:
           args: --target x86_64-pc-windows-msvc --config src-tauri/tauri.private-s3.conf.json --bundles nsis
           retryAttempts: 2
 
-      - name: stage Windows installer and portable executable
+      - name: stage Windows installer and portable ZIP
         if: matrix.config.release == 'windows'
         shell: bash
         run: |
@@ -156,7 +156,16 @@ jobs:
           version=$(node -p 'require("./apps/readest-app/package.json").version')
           output=target/x86_64-pc-windows-msvc/release
           cp "$output"/bundle/nsis/*-setup.exe "dist-private/Readest_Private_${version}_x64-setup.exe"
-          cp "$output/readest-private.exe" "dist-private/Readest_Private_${version}_x64-portable.exe"
+          mkdir -p portable
+          cp "$output/readest-private.exe" portable/
+          cat > 'portable/Start Readest Private.cmd' <<'CMD'
+          @echo off
+          setlocal
+          set "WEBVIEW2_USER_DATA_FOLDER=%~dp0WebView2"
+          start "" /D "%~dp0" "%~dp0readest-private.exe"
+          endlocal
+          CMD
+          powershell.exe -NoProfile -Command "Compress-Archive -Path portable/* -DestinationPath dist-private/Readest_Private_${version}_x64-portable.zip"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

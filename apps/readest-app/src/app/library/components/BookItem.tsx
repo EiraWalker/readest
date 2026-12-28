@@ -111,6 +111,7 @@ const BookItem: React.FC<BookItemProps> = ({
   const privateS3 = isPrivateS3Mode();
   const canUpload = privateS3 ? !!book.downloadedAt || !book.uploadedAt : !book.uploadedAt;
   const canDownload = !!book.uploadedAt && !book.downloadedAt;
+  const uploadSynced = privateS3 && canUpload && fileSynced;
   const isIndeterminate = transferProgress === INDETERMINATE_PROGRESS;
 
   // ABS books track progress in seconds, not pages, so the row shows a
@@ -346,8 +347,15 @@ const BookItem: React.FC<BookItemProps> = ({
                   !isAudiobook(book) &&
                   (canUpload || canDownload) && (
                     <button
-                      aria-label={canUpload ? _('Upload Book') : _('Download Book')}
-                      title={canUpload && fileSynced ? _('Synced') : undefined}
+                      aria-label={
+                        uploadSynced
+                          ? _('Synced')
+                          : canUpload
+                            ? _('Upload Book')
+                            : _('Download Book')
+                      }
+                      title={uploadSynced ? _('Synced') : undefined}
+                      disabled={uploadSynced}
                       className='show-cloud-button -m-2 p-2'
                       onPointerDown={(e) => e.stopPropagation()}
                       onKeyDown={(e) => {

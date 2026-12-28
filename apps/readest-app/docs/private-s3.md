@@ -12,7 +12,7 @@ and provider behavior.
 
 The fork's **Release Readest Private** GitHub Actions workflow uses the
 upstream release build steps for the Windows x86_64 NSIS installer and portable
-executable, and the Android ARM64 APK. Branch builds upload Actions artifacts.
+ZIP, and the Android ARM64 APK. Branch builds upload Actions artifacts.
 A published `v…-private-s3.…` GitHub Release receives assets in this fork.
 A branch APK uses a temporary test certificate. A release APK requires the
 fork's `PRIVATE_S3_ANDROID_KEY_ALIAS`, `PRIVATE_S3_ANDROID_KEY_PASSWORD`, and
@@ -26,8 +26,8 @@ installation and library first, then replace only the executable. Keep the
 installation path, WebView2 profile and OS account so settings and saved
 credentials stay accessible. For an independent portable library, put the
 executable in a separate directory. To isolate its WebView2 storage, use the
-same launcher convention as v0.12.17, setting `WEBVIEW2_USER_DATA_FOLDER` to
-that installation's adjacent **WebView2** directory before launching.
+bundled **Start Readest Private.cmd** as in v0.12.17. It sets
+`WEBVIEW2_USER_DATA_FOLDER` to the adjacent **WebView2** directory.
 
 The Android package is **com.bilingify.readest.private**. It stores the library
 in its application sandbox alongside the ordinary app's independent sandbox.

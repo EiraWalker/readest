@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 /**
  * #7793: custom fonts sync through the file-based providers. A font pass keeps
@@ -20,6 +20,8 @@ vi.mock('@/services/sync/replicaBinaryUpload', () => ({
 import type { EnvConfigType } from '@/services/environment';
 import type { FileSyncProvider } from '@/services/sync/file/provider';
 import { downloadFont, syncFonts, type RemoteFontIndex } from '@/services/sync/file/fonts';
+import { computeFontContentId } from '@/services/fontService';
+import { partialMD5 } from '@/utils/md5';
 import { useCustomFontStore } from '@/store/customFontStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import type { CustomFont } from '@/styles/fonts';
@@ -107,6 +109,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   seed([]);
 });
+
+afterEach(() => vi.unstubAllEnvs());
 
 describe('syncFonts', () => {
   test('uploads a font imported here and lists it in fonts.json', async () => {
@@ -393,4 +397,23 @@ describe('downloadFont', () => {
     );
     expect(appService.writeFile).not.toHaveBeenCalled();
   });
+});
+
+test('checks a Private S3 font before writing it to the local bundle', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PRIVATE_S3', 'true');
+  const r = memoryProvider();
+  const filename = 'Inter-Regular.ttf';
+  const file = new File([BYTES], filename);
+  const contentId = computeFontContentId(await partialMD5(file), file.size, filename);
+  const path = `/Readest/fonts/${contentId}/${filename}`;
+  const placeholder = font({ contentId, unavailable: true });
+  const service = await envConfig.getAppService();
+  r.files.set(path, new Uint8Array([4, 3, 2, 1]).buffer);
+
+  await expect(downloadFont(r.provider, service, placeholder)).rejects.toThrow('content ID');
+  expect(appService.writeFile).not.toHaveBeenCalled();
+
+  r.files.set(path, BYTES);
+  await expect(downloadFont(r.provider, service, placeholder)).resolves.toBe(true);
+  expect(appService.writeFile).toHaveBeenCalledWith(placeholder.path, 'Fonts', BYTES);
 });

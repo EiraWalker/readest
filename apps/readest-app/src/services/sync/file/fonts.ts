@@ -3,6 +3,9 @@ import type { AppService } from '@/types/system';
 import { type CustomFont, getFontFormat, getMimeType } from '@/styles/fonts';
 import { migrateLegacyFonts, useCustomFontStore } from '@/store/customFontStore';
 import { getFilename } from '@/utils/path';
+import { partialMD5 } from '@/utils/md5';
+import { computeFontContentId } from '@/services/fontService';
+import { isPrivateS3Mode } from '../privateS3';
 import { uniqueId } from '@/utils/misc';
 import type { FileSyncProvider } from './provider';
 import type { SyncStrategy } from './engine';
@@ -199,8 +202,15 @@ export const downloadFont = async (
 ): Promise<boolean> => {
   if (!font.contentId || !font.bundleDir) return false;
   const dir = buildFontDirPath(provider.rootPath, font.contentId);
-  const bytes = await provider.readBinary(`${dir}/${getFilename(font.path)}`);
+  const filename = getFilename(font.path);
+  const bytes = await provider.readBinary(`${dir}/${filename}`);
   if (!bytes) return false;
+  if (isPrivateS3Mode()) {
+    const checksum = await partialMD5(new File([bytes], filename));
+    if (computeFontContentId(checksum, bytes.byteLength, filename) !== font.contentId) {
+      throw new Error('Synced font does not match its content ID');
+    }
+  }
   await appService.createDir(font.bundleDir, 'Fonts', true);
   await appService.writeFile(font.path, 'Fonts', bytes);
   return true;
